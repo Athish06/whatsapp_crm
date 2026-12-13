@@ -31,7 +31,7 @@ class DashboardService:
         messages_failed = await self.db.messages.count_documents(
             {
                 "user_id": user_id,
-                "status": {"$in": [MessageStatus.FAILED.value, "failed_permanently"]}
+                "status": {"$in": [MessageStatus.FAILED.value, "failed_final", "failed_permanently"]}
             }
         )
         

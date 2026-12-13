@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 from dotenv import load_dotenv
+import asyncio
 import logging
 
 # Load environment variables
@@ -52,6 +53,36 @@ async def health_check():
     return {"status": "healthy"}
 
 
+@app.get("/api/health/worker")
+async def worker_health_check():
+    """Scheduler worker heartbeat endpoint for monitoring observability."""
+    from datetime import datetime, timezone
+    try:
+        db = Database.get_database()
+        hb = await db.system_health.find_one({"_id": "scheduler_worker"}, {"_id": 0})
+        if not hb:
+            return {"status": "starting", "healthy": False, "stale_seconds": None}
+        last_tick = hb.get("last_tick_at")
+        if isinstance(last_tick, datetime):
+            if last_tick.tzinfo is None:
+                last_tick = last_tick.replace(tzinfo=timezone.utc)
+            stale_seconds = round((datetime.now(timezone.utc) - last_tick).total_seconds(), 1)
+        else:
+            stale_seconds = None
+        is_healthy = stale_seconds is not None and stale_seconds <= 25.0
+        return {
+            "status": hb.get("status", "unknown") if is_healthy else "stalled",
+            "healthy": is_healthy,
+            "stale_seconds": stale_seconds,
+            "last_tick_iso": hb.get("last_tick_iso"),
+            "queue_depth": hb.get("queue_depth", 0),
+            "active_campaigns": hb.get("active_campaigns", 0),
+            "provider_mode": hb.get("provider_mode", "mock"),
+        }
+    except Exception as e:
+        return {"status": "error", "healthy": False, "error": str(e)}
+
+
 @app.on_event("startup")
 async def startup_event():
     """Initialize database connection and start scheduler on startup."""
@@ -83,18 +114,25 @@ async def startup_event():
             logger.error(f"Failed to run database migration: {migration_err}")
         
         # Initialize and start scheduler worker
-        from services.scheduler_service import SchedulerWorker
-        message_scheduler = SchedulerWorker(db)
-        message_scheduler.start()
-        logger.info("Scheduler worker started")
+        try:
+            from services.scheduler_service import SchedulerWorker
+            message_scheduler = SchedulerWorker(db)
+            message_scheduler.start()
+            logger.info("Scheduler worker started")
+        except Exception as sched_err:
+            logger.error(f"Failed to start scheduler worker: {sched_err}")
         
         # Initialize WhatsApp Web Sender (Playwright)
         import os
         if os.environ.get("PROVIDER_MODE", "mock").lower() == "whatsapp_web":
-            from services.whatsapp_sender import get_whatsapp_sender
-            sender = get_whatsapp_sender()
-            # Start playwright context without blocking
-            asyncio.create_task(sender.start())
+            try:
+                from services.whatsapp_sender import get_whatsapp_sender
+                sender = get_whatsapp_sender()
+                await sender.sync_daily_count_from_db(db)
+                # Start playwright context without blocking
+                asyncio.create_task(sender.start())
+            except Exception as wa_err:
+                logger.error(f"Failed to initialize WhatsApp Web sender: {wa_err}")
         
     except Exception as e:
         logger.warning(f"Could not connect to MongoDB: {e}")

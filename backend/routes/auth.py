@@ -10,9 +10,20 @@ from schemas import (
 )
 from services import AuthService
 from config import get_db
+from middleware.auth import get_current_user
 from utils.email_service import send_otp_email, send_password_changed_email
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
+
+
+@router.get("/me")
+async def get_me(current_user: dict = Depends(get_current_user)):
+    """Verify current JWT session (cookie or Bearer token) and return active user."""
+    return {
+        "authenticated": True,
+        "user_id": current_user["user_id"],
+        "email": current_user.get("email"),
+    }
 
 
 @router.post("/send-otp")
@@ -89,14 +100,14 @@ async def register(
         service = AuthService(db)
         token_response = await service.register(user_data)
         
-        # Set JWT token in secure HTTP-only cookie
+        # Set JWT token in secure HTTP-only session cookie (clears when browser session ends)
         response.set_cookie(
             key="access_token",
             value=token_response.access_token,
             httponly=True,
             secure=False,  # Set to True in production with HTTPS
             samesite="lax",
-            max_age=60 * 60 * 24 * 7  # 7 days
+            path="/",
         )
         
         return token_response
@@ -118,14 +129,14 @@ async def login(
         service = AuthService(db)
         token_response = await service.login(credentials)
         
-        # Set JWT token in secure HTTP-only cookie
+        # Set JWT token in secure HTTP-only session cookie (clears when browser session ends)
         response.set_cookie(
             key="access_token",
             value=token_response.access_token,
             httponly=True,
             secure=False,  # Set to True in production with HTTPS
             samesite="lax",
-            max_age=60 * 60 * 24 * 7  # 7 days
+            path="/",
         )
         
         return token_response
@@ -144,7 +155,7 @@ async def login(
 @router.post("/logout")
 async def logout(response: Response):
     """Logout user by clearing the JWT cookie."""
-    response.delete_cookie(key="access_token")
+    response.delete_cookie(key="access_token", path="/", samesite="lax")
     return {"message": "Logged out successfully"}
 
 

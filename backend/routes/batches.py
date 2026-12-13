@@ -2,7 +2,7 @@
 Batch routes for campaign management.
 """
 from fastapi import APIRouter, HTTPException, Depends, Query
-from typing import Any
+from typing import Any, Optional
 from datetime import datetime, timezone
 from schemas import BatchCreate, BatchSplitEstimate, BatchUpdateRequest
 from services import BatchService
@@ -50,8 +50,14 @@ async def create_batch(
             campaign_name=batch_data.campaign_name,
             file_id=batch_data.file_id,
             shop_id=batch_data.shop_id,
+            offer_strategy=getattr(batch_data, 'offer_strategy', None),
             ai_mode=batch_data.ai_mode if hasattr(batch_data, 'ai_mode') else False,
             fixed_product=batch_data.fixed_product if hasattr(batch_data, 'fixed_product') else None,
+            fixed_offer_id=getattr(batch_data, 'fixed_offer_id', None),
+            fixed_discount=getattr(batch_data, 'fixed_discount', None),
+            segment_offer_map=batch_data.segment_offers if hasattr(batch_data, 'segment_offers') else None,
+            enable_upsell=batch_data.enable_upsell if hasattr(batch_data, 'enable_upsell') else False,
+            period_tag=batch_data.period_tag if hasattr(batch_data, 'period_tag') else None,
         )
         
         # The scheduler worker (7s poll) will automatically pick up
@@ -64,13 +70,14 @@ async def create_batch(
 
 @router.get("/list")
 async def list_batches(
+    shop_id: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db)
 ):
-    """List all batches for the current user."""
+    """List all batches for the current user (optionally filtered by shop_id)."""
     user_id = current_user.get("user_id") or current_user.get("id")
     service = BatchService(db)
-    batches = await service.list_batches(user_id)
+    batches = await service.list_batches(user_id, shop_id=shop_id)
     return {"batches": batches}
 
 
@@ -222,14 +229,15 @@ async def get_batch_messages(
 
 @router.delete("/clear-all")
 async def clear_all_batches(
+    shop_id: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db)
 ):
-    """Clear all batches and messages for the current user."""
+    """Clear all batches and messages for the current user (optionally scoped to one shop)."""
     try:
         user_id = current_user.get("user_id") or current_user.get("id")
         service = BatchService(db)
-        result = await service.clear_all_batches(user_id)
+        result = await service.clear_all_batches(user_id, shop_id=shop_id)
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -237,55 +245,36 @@ async def clear_all_batches(
 
 @router.get("/campaigns/list")
 async def list_campaigns(
+    shop_id: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db),
 ):
     """List all campaigns with live stats (sent, failed, segment breakdown)."""
     try:
+        from services.monitoring_service import get_campaign_metrics
         user_id = current_user.get("user_id") or current_user.get("id")
+        camp_query = {"user_id": user_id}
+        if shop_id:
+            camp_query["shop_id"] = shop_id
         campaigns = await db.campaigns.find(
-            {"user_id": user_id}
+            camp_query
         ).sort("created_at", -1).to_list(100)
 
         result = []
         for c in campaigns:
             c["_id"] = str(c["_id"])
-            if isinstance(c.get("created_at"), datetime):
-                dt = c["created_at"]
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                c["created_at"] = dt.isoformat()
-            if isinstance(c.get("updated_at"), datetime):
-                dt = c["updated_at"]
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                c["updated_at"] = dt.isoformat()
-            if isinstance(c.get("completed_at"), datetime):
-                dt = c["completed_at"]
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                c["completed_at"] = dt.isoformat()
+            for dt_field in ("created_at", "updated_at", "completed_at", "cooldown_until"):
+                if isinstance(c.get(dt_field), datetime):
+                    dt = c[dt_field]
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    c[dt_field] = dt.isoformat()
 
-            # Live message counts straight from messages collection
-            campaign_id = c["_id"]
-            batch_ids_cursor = db.batches.find(
-                {"campaign_id": campaign_id}, {"_id": 0, "id": 1}
-            )
-            batch_ids = [b["id"] async for b in batch_ids_cursor]
-
-            if batch_ids:
-                sent = await db.messages.count_documents(
-                    {"batch_id": {"$in": batch_ids}, "status": {"$in": ["sent", "delivered"]}}
-                )
-                failed = await db.messages.count_documents(
-                    {"batch_id": {"$in": batch_ids}, "status": "failed"}
-                )
-                pending = await db.messages.count_documents(
-                    {"batch_id": {"$in": batch_ids}, "status": {"$in": ["pending", "processing"]}}
-                )
-                c["live_sent"] = sent
-                c["live_failed"] = failed
-                c["live_pending"] = pending
+            stats = await get_campaign_metrics(db, c["_id"])
+            c["live_sent"] = stats["sent"]
+            c["live_failed"] = stats["failed"]
+            c["live_pending"] = stats["pending"]
+            c["live_retry_wait"] = stats["retry_wait"]
 
             result.append(c)
 
@@ -372,15 +361,15 @@ async def get_campaign_details(
 
 @router.get("/queue/stats")
 async def get_queue_stats(
+    shop_id: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db)
 ):
-    """Get message queue statistics."""
+    """Get message queue statistics scoped to current user (and optional shop)."""
     try:
-        from services.scheduler_service import SchedulerWorker
-        worker = SchedulerWorker(db)
-        stats = await worker.get_queue_stats()
-        return stats
+        from services.scheduler_service import compute_queue_stats
+        user_id = current_user.get("user_id") or current_user.get("id")
+        return await compute_queue_stats(db, user_id=user_id, shop_id=shop_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -395,18 +384,12 @@ async def pause_campaign(
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db),
 ):
-    """Pause a sending campaign. Worker stops after finishing current item."""
+    """Pause a scheduled or sending campaign. Worker stops after finishing current item."""
     try:
         user_id = current_user.get("user_id") or current_user.get("id")
-        result = await db.campaigns.update_one(
-            {"_id": campaign_id, "user_id": user_id, "status": {"$in": ["sending", "pending", "in_progress"]}},
-            {"$set": {"status": "paused", "updated_at": datetime.now(timezone.utc)}},
-        )
-        if result.modified_count == 0:
-            raise HTTPException(status_code=400, detail="Campaign not found or cannot be paused")
-        return {"message": "Campaign paused", "campaign_id": campaign_id}
-    except HTTPException:
-        raise
+        return await BatchService(db).pause_campaign(campaign_id, user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -420,15 +403,9 @@ async def resume_campaign(
     """Resume a paused campaign. Worker picks up items on next poll cycle."""
     try:
         user_id = current_user.get("user_id") or current_user.get("id")
-        result = await db.campaigns.update_one(
-            {"_id": campaign_id, "user_id": user_id, "status": "paused"},
-            {"$set": {"status": "sending", "updated_at": datetime.now(timezone.utc)}},
-        )
-        if result.modified_count == 0:
-            raise HTTPException(status_code=400, detail="Campaign not found or not paused")
-        return {"message": "Campaign resumed", "campaign_id": campaign_id}
-    except HTTPException:
-        raise
+        return await BatchService(db).resume_campaign(campaign_id, user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -449,15 +426,15 @@ async def cancel_campaign(
             {"$set": {"status": "cancelled", "completed_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc)}},
         )
 
-        # Cancel all pending/retry_wait queue items in messages
+        # Cancel all pending/paused/retry_wait queue items in messages
         queue_result = await db.messages.update_many(
-            {"campaign_id": campaign_id, "status": {"$in": ["pending", "retry_wait"]}},
+            {"campaign_id": campaign_id, "user_id": user_id, "status": {"$in": ["pending", "retry_wait", "paused"]}},
             {"$set": {"status": "cancelled", "updated_at": datetime.now(timezone.utc).isoformat()}},
         )
 
-        # Cancel pending batches
+        # Cancel active/scheduled/paused batches
         await db.batches.update_many(
-            {"campaign_id": campaign_id, "status": {"$in": ["pending", "sending"]}},
+            {"campaign_id": campaign_id, "user_id": user_id, "status": {"$in": ["pending", "scheduled", "sending", "in_progress", "paused"]}},
             {"$set": {"status": "cancelled"}},
         )
 
@@ -485,24 +462,8 @@ async def get_campaign_live_stats(
         if not campaign:
             raise HTTPException(status_code=404, detail="Campaign not found")
 
-        # Aggregate from messages for real-time accuracy
-        pipeline = [
-            {"$match": {"campaign_id": campaign_id}},
-            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
-        ]
-        counts = {}
-        async for doc in db.messages.aggregate(pipeline):
-            counts[doc["_id"]] = doc["count"]
-
-        total = sum(counts.values())
-        # Support both "sent" (new scheduler spec) and "delivered" (legacy)
-        delivered = counts.get("sent", 0) + counts.get("delivered", 0)
-        pending = counts.get("pending", 0)
-        processing = counts.get("processing", 0)
-        retry_wait = counts.get("retry_wait", 0)
-        # Support both "failed_permanently" (new) and "failed_final" (legacy)
-        failed_final = counts.get("failed_permanently", 0) + counts.get("failed_final", 0)
-        cancelled = counts.get("cancelled", 0)
+        from services.monitoring_service import get_campaign_metrics
+        metrics = await get_campaign_metrics(db, campaign_id)
 
         # Convert datetimes
         c_status = campaign.get("status", "pending")
@@ -518,22 +479,30 @@ async def get_campaign_live_stats(
                 completed_at = completed_at.replace(tzinfo=timezone.utc)
             completed_at = completed_at.isoformat()
 
+        cooldown_until = campaign.get("cooldown_until")
+        if isinstance(cooldown_until, datetime):
+            if cooldown_until.tzinfo is None:
+                cooldown_until = cooldown_until.replace(tzinfo=timezone.utc)
+            cooldown_until = cooldown_until.isoformat()
+
         return {
             "campaign_id": campaign_id,
             "campaign_name": campaign.get("campaign_name", ""),
             "status": c_status,
-            "total_targeted": total,
-            "delivered": delivered,
-            "pending": pending + processing,
-            "retry_wait": retry_wait,
-            "failed_final": failed_final,
-            "cancelled": cancelled,
+            "cooldown_until": cooldown_until,
+            "cooldown_reason": campaign.get("cooldown_reason"),
+            "total_targeted": metrics["total"],
+            "delivered": metrics["sent"],
+            "pending": metrics["pending_only"] + metrics["processing"],
+            "retry_wait": metrics["retry_wait"],
+            "failed_final": metrics["failed"],
+            "cancelled": metrics["cancelled"],
             "completed_batches": campaign.get("completed_batches", 0),
             "total_batches": campaign.get("total_batches", 0),
             "segment_stats": campaign.get("segment_stats", {}),
             "created_at": created_at,
             "completed_at": completed_at,
-            "progress_pct": round(delivered / total * 100, 1) if total > 0 else 0,
+            "progress_pct": metrics["progress_pct"],
         }
     except HTTPException:
         raise
@@ -547,8 +516,9 @@ async def get_campaign_dlq(
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db),
 ):
-    """Get all failed_final items for the Dead Letter Queue desk."""
+    """Get all permanently failed items for the Dead Letter Queue desk."""
     try:
+        from services.monitoring_service import TERMINAL_FAILED_STATUSES
         user_id = current_user.get("user_id") or current_user.get("id")
 
         # Verify campaign ownership
@@ -560,7 +530,7 @@ async def get_campaign_dlq(
             raise HTTPException(status_code=404, detail="Campaign not found")
 
         items = await db.messages.find(
-            {"campaign_id": campaign_id, "status": "failed_final"},
+            {"campaign_id": campaign_id, "status": {"$in": TERMINAL_FAILED_STATUSES}},
             {"_id": 0},
         ).sort("updated_at", -1).to_list(500)
 
@@ -581,23 +551,42 @@ async def requeue_item(
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(get_db),
 ):
-    """Re-queue a failed_final item back into the active queue."""
+    """Re-queue a failed item back into the active queue (resets both attempt_count and retry_count)."""
     try:
+        from services.monitoring_service import TERMINAL_FAILED_STATUSES
         user_id = current_user.get("user_id") or current_user.get("id")
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
 
-        result = await db.messages.update_one(
-            {"id": item_id, "user_id": user_id, "status": "failed_final"},
+        msg = await db.messages.find_one(
+            {"id": item_id, "user_id": user_id, "status": {"$in": TERMINAL_FAILED_STATUSES}},
+            {"_id": 0, "id": 1, "batch_id": 1, "campaign_id": 1},
+        )
+        if not msg:
+            raise HTTPException(status_code=404, detail="Item not found or not in terminal failed state")
+
+        await db.messages.update_one(
+            {"id": item_id, "user_id": user_id},
             {"$set": {
                 "status": "pending",
+                "attempt_count": 0,
                 "retry_count": 0,
+                "locked_at": None,
+                "failure_reason": None,
                 "next_attempt_at": now,
                 "error": None,
                 "updated_at": now.isoformat(),
             }},
         )
-        if result.modified_count == 0:
-            raise HTTPException(status_code=404, detail="Item not found or not in failed_final")
+        if msg.get("batch_id"):
+            await db.batches.update_one(
+                {"id": msg["batch_id"]},
+                {"$set": {"status": "pending", "updated_at": now.isoformat()}},
+            )
+        if msg.get("campaign_id"):
+            await db.campaigns.update_one(
+                {"_id": msg["campaign_id"], "user_id": user_id},
+                {"$set": {"status": "sending", "cooldown_until": None, "updated_at": now}},
+            )
 
         return {"message": "Item re-queued successfully", "item_id": item_id}
     except HTTPException:
@@ -614,18 +603,20 @@ async def resolve_item(
 ):
     """Mark a failed item as resolved, removing it from the DLQ view."""
     try:
+        from services.monitoring_service import TERMINAL_FAILED_STATUSES
         user_id = current_user.get("user_id") or current_user.get("id")
+        now = datetime.now(timezone.utc)
 
         result = await db.messages.update_one(
-            {"id": item_id, "user_id": user_id, "status": "failed_final"},
+            {"id": item_id, "user_id": user_id, "status": {"$in": TERMINAL_FAILED_STATUSES}},
             {"$set": {
                 "status": "resolved",
-                "resolved_at": datetime.now().isoformat(),
-                "updated_at": datetime.now().isoformat(),
+                "resolved_at": now.isoformat(),
+                "updated_at": now.isoformat(),
             }},
         )
         if result.modified_count == 0:
-            raise HTTPException(status_code=404, detail="Item not found or not in failed_final")
+            raise HTTPException(status_code=404, detail="Item not found or not in terminal failed state")
 
         return {"message": "Item marked as resolved", "item_id": item_id}
     except HTTPException:

@@ -28,11 +28,18 @@ IST_OFFSET = timedelta(hours=5, minutes=30)
 def _now_ist() -> datetime:
     return datetime.now(timezone.utc) + IST_OFFSET
 
-def _next_day_9am_ist_utc() -> datetime:
-    """Return the next 9AM IST as a UTC datetime (for rescheduling)."""
+def _next_working_window_ist_utc() -> datetime:
+    """Return the next 9AM IST window as a UTC datetime (today 9AM if before 9AM, else tomorrow 9AM)."""
     now_ist = _now_ist()
-    next_day = now_ist.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    return next_day - IST_OFFSET
+    target_ist = now_ist.replace(hour=9, minute=0, second=0, microsecond=0)
+    if now_ist.hour >= 9:
+        target_ist = target_ist + timedelta(days=1)
+    return target_ist - IST_OFFSET
+
+
+def _next_day_9am_ist_utc() -> datetime:
+    """Backward-compatible alias for _next_working_window_ist_utc."""
+    return _next_working_window_ist_utc()
 
 
 class WhatsAppWebSender:
@@ -58,6 +65,7 @@ class WhatsAppWebSender:
             return
             
         try:
+            # pyrefly: ignore[missing-import]
             from playwright.async_api import async_playwright
         except ImportError:
             logger.error("Playwright not installed. Run: pip install playwright && playwright install chromium")
@@ -99,6 +107,22 @@ class WhatsAppWebSender:
             self._daily_count = 0
             self._daily_count_date = today_ist
 
+    async def sync_daily_count_from_db(self, db: Any):
+        """Restore today's sent count from MongoDB so daily safety limit survives server restarts."""
+        try:
+            now_ist = _now_ist()
+            start_ist_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0) - IST_OFFSET
+            start_utc_iso = start_ist_utc.replace(tzinfo=timezone.utc).isoformat()
+            sent_today = await db.messages.count_documents({
+                "status": {"$in": ["sent", "delivered"]},
+                "delivered_at": {"$gte": start_utc_iso},
+            })
+            self._daily_count = int(sent_today)
+            self._daily_count_date = now_ist.strftime("%Y-%m-%d")
+            logger.info(f"[WhatsAppSender] Restored daily sent count from DB: {self._daily_count}/{self._max_per_day}")
+        except Exception as e:
+            logger.warning(f"[WhatsAppSender] Could not sync daily count from DB: {e}")
+
     def is_within_working_hours(self) -> bool:
         hour_ist = _now_ist().hour
         return self.WORKING_HOURS_START <= hour_ist < self.WORKING_HOURS_END
@@ -112,24 +136,25 @@ class WhatsAppWebSender:
 
     async def send_message(self, phone: str, message: str) -> Dict[str, Any]:
         """Send a message using the active Playwright page."""
-        # if not self.is_within_working_hours():
-        #     return {
-        #         "success": False, "provider_sid": None,
-        #         "error": "outside_working_hours", "reschedule_at": _next_day_9am_ist_utc()
-        #     }
+        enforce_hours = os.environ.get("ENFORCE_WORKING_HOURS", "false").lower() == "true"
+        if enforce_hours and not self.is_within_working_hours():
+            return {
+                "success": False, "provider_sid": None,
+                "error": "outside_working_hours", "reschedule_at": _next_working_window_ist_utc()
+            }
 
         self._reset_daily_counter_if_needed()
         if self._daily_count >= self._max_per_day:
             return {
                 "success": False, "provider_sid": None,
-                "error": "rate_limit", "reschedule_at": _next_day_9am_ist_utc()
+                "error": "rate_limit", "reschedule_at": _next_working_window_ist_utc()
             }
 
         if self._consecutive_failures >= 5:
             self._consecutive_failures = 0
             return {
                 "success": False, "provider_sid": None,
-                "error": "rate_limit", "reschedule_at": _next_day_9am_ist_utc()
+                "error": "rate_limit", "reschedule_at": _next_working_window_ist_utc()
             }
 
         if not self._is_running or not self.page:
@@ -145,21 +170,29 @@ class WhatsAppWebSender:
             # 1. Navigate to the chat
             await self.page.goto(f"https://web.whatsapp.com/send?phone={clean_phone}&text={encoded_message}", wait_until="load")
             
-            # 2. Wait for the send button to appear (or invalid number modal)
+            # 2. Wait for the send button to appear (or invalid number / QR disconnect modal)
             try:
-                # Wait for the chat text box/send button
                 await self.page.wait_for_selector('button[aria-label="Send"]', timeout=20000)
             except Exception:
-                # Check if it's an invalid number dialog
-                invalid = await self.page.evaluate('''() => {
-                    return document.body.innerText.includes('Phone number shared via url is invalid');
+                diag = await self.page.evaluate('''() => {
+                    const txt = document.body ? document.body.innerText : '';
+                    return {
+                        invalid: txt.includes('Phone number shared via url is invalid'),
+                        qr: txt.includes('Use WhatsApp on your phone') || !!document.querySelector('canvas[aria-label*="Scan"]')
+                    };
                 }''')
-                if invalid:
+                if diag.get("invalid"):
                     logger.warning(f"[WhatsAppSender] Invalid number {phone}")
-                    self._consecutive_failures += 1
+                    # Invalid phone is bad customer data, NOT a WhatsApp rate-limit signal
                     return {
                         "success": False, "provider_sid": None,
                         "error": "invalid_number", "reschedule_at": None
+                    }
+                if diag.get("qr"):
+                    logger.error("[WhatsAppSender] WhatsApp Web session disconnected (QR screen visible)")
+                    return {
+                        "success": False, "provider_sid": None,
+                        "error": "whatsapp_disconnected", "reschedule_at": datetime.now(timezone.utc) + timedelta(minutes=5)
                     }
                 raise Exception("Timeout waiting for send button or chat to load")
 

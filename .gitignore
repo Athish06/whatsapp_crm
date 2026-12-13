@@ -126,3 +126,7 @@ frontend/build/
 *.local
 readme's
 *.csv
+study/
+hard_test_csvs/
+project_plan_2.md 
+project_plan.md 

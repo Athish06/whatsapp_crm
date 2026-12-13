@@ -158,11 +158,18 @@ class WhatsAppWebProvider(BaseProvider):
         from services.whatsapp_sender import get_whatsapp_sender
         sender = get_whatsapp_sender()
         result = await sender.send_message(phone, content)
+        err = result.get("error")
+        if result["success"]:
+            outcome = "success"
+        elif err in ("invalid_number", "blocked_by_user", "template_error"):
+            outcome = "permanent"
+        else:
+            outcome = "temporary"
         return {
             "success": result["success"],
             "provider_sid": result.get("provider_sid"),
-            "error": result.get("error"),
-            "outcome": "success" if result["success"] else "temporary",
+            "error": err,
+            "outcome": outcome,
             "reschedule_at": result.get("reschedule_at"),
         }
 

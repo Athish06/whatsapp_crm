@@ -41,6 +41,33 @@ class CustomerService:
             "suggested_mapping": suggested_mapping
         }
     
+    @staticmethod
+    def _merge_insight_fields(customer: Dict[str, Any], insight: Optional[Dict[str, Any]]) -> None:
+        """Attach computed insight fields onto a customer response dict (in-place)."""
+        if insight:
+            customer["segment"] = insight.get("segment", "boring")
+            customer["rfm_score"] = insight.get("rfm_score")
+            customer["r_score"] = insight.get("r_score")
+            customer["f_score"] = insight.get("f_score")
+            customer["m_score"] = insight.get("m_score")
+            customer["b_score"] = insight.get("b_score")
+            customer["value_score"] = insight.get("value_score")
+            customer["is_churning"] = insight.get("is_churning")
+            customer["bulkiness"] = insight.get("bulkiness")
+            customer["recency_days"] = insight.get("recency_days")
+            customer["frequency"] = insight.get("frequency")
+            customer["monetary"] = insight.get("monetary")
+            customer["favorite_category"] = insight.get("favorite_category")
+            customer["favorite_premium_product"] = insight.get("favorite_premium_product")
+            customer["favorite_bulk_product"] = insight.get("favorite_bulk_product")
+            customer["second_favorite_premium_product"] = insight.get("second_favorite_premium_product")
+            customer["recently_bought_product"] = insight.get("recently_bought_product")
+            customer["complementary_product"] = insight.get("complementary_product")
+            customer["top_categories"] = insight.get("top_categories", [])
+            customer["top_n_product_ids"] = insight.get("top_n_product_ids", [])
+        else:
+            customer["segment"] = "boring"
+
     def _suggest_column_mapping(self, columns: List[str]) -> Dict[str, Optional[str]]:
         """
         Suggest mapping for detected columns based on common patterns.
@@ -254,29 +281,15 @@ class CustomerService:
             
             for c in customers_response:
                 cust_key = c.get("customer_id") or c.get("phone", "")
-                insight = insights.get(cust_key)
-                if insight:
-                    c["segment"] = insight.get("segment", "boring")
-                    c["rfm_score"] = insight.get("rfm_score")
-                    c["r_score"] = insight.get("r_score")
-                    c["f_score"] = insight.get("f_score")
-                    c["m_score"] = insight.get("m_score")
-                    c["b_score"] = insight.get("b_score")
-                    c["recency_days"] = insight.get("recency_days")
-                    c["frequency"] = insight.get("frequency")
-                    c["monetary"] = insight.get("monetary")
-                    c["favorite_category"] = insight.get("favorite_category")
-                    c["top_categories"] = insight.get("top_categories", [])
-                else:
-                    c["segment"] = "boring"
+                self._merge_insight_fields(c, insights.get(cust_key))
 
         return {
             "total_customers": len(customers_response),
             "classifications": classifications,
             "customers": customers_response,
             "rfm_info": {
-                "method": "Hybrid RFM+B Intelligence",
-                "note": "RFM scores computed from transaction data via customer_insights pipeline"
+                "method": "Adaptive Percentile RFM+B (Option A)",
+                "note": "Dynamic RFM+B percentiles computed per shop from transaction data via customer_insights pipeline"
             }
         }
     
@@ -353,28 +366,24 @@ class CustomerService:
             {"_id": 0}
         ).sort("uploaded_at", -1).to_list(1000)
         
-        # Merge segment/RFM fields from customer_insights for each customer
-        if shop_id and customers:
-            insights_cursor = self.db.customer_insights.find({"shop_id": shop_id})
-            insights = {doc["customer_id"]: doc async for doc in insights_cursor}
-            
-            for c in customers:
-                cust_key = c.get("customer_id") or c.get("phone", "")
-                insight = insights.get(cust_key)
-                if insight:
-                    c["segment"] = insight.get("segment", "boring")
-                    c["rfm_score"] = insight.get("rfm_score")
-                    c["r_score"] = insight.get("r_score")
-                    c["f_score"] = insight.get("f_score")
-                    c["m_score"] = insight.get("m_score")
-                    c["b_score"] = insight.get("b_score")
-                    c["recency_days"] = insight.get("recency_days")
-                    c["frequency"] = insight.get("frequency")
-                    c["monetary"] = insight.get("monetary")
-                    c["favorite_category"] = insight.get("favorite_category")
-                    c["top_categories"] = insight.get("top_categories", [])
-                else:
-                    c["segment"] = "boring"
+        # Merge segment/RFM & behavioral insight fields for every customer
+        if customers:
+            if shop_id:
+                insights_cursor = self.db.customer_insights.find({"shop_id": shop_id})
+                insights = {doc["customer_id"]: doc async for doc in insights_cursor}
+                for c in customers:
+                    cust_key = c.get("customer_id") or c.get("phone", "")
+                    self._merge_insight_fields(c, insights.get(cust_key))
+            else:
+                shop_ids = list({c.get("shop_id") for c in customers if c.get("shop_id")})
+                insights_by_shop_cust = {}
+                if shop_ids:
+                    insights_cursor = self.db.customer_insights.find({"shop_id": {"$in": shop_ids}})
+                    async for doc in insights_cursor:
+                        insights_by_shop_cust[(doc.get("shop_id"), doc.get("customer_id"))] = doc
+                for c in customers:
+                    cust_key = c.get("customer_id") or c.get("phone", "")
+                    self._merge_insight_fields(c, insights_by_shop_cust.get((c.get("shop_id"), cust_key)))
         
         return {"customers": customers, "total": len(customers)}
     
@@ -435,21 +444,7 @@ class CustomerService:
         for c in customers:
             sid = c.get("shop_id")
             cust_id = c.get("customer_id") or c.get("phone", "")
-            insight = insights.get((sid, cust_id))
-            if insight:
-                c["segment"] = insight.get("segment", "boring")
-                c["rfm_score"] = insight.get("rfm_score")
-                c["r_score"] = insight.get("r_score")
-                c["f_score"] = insight.get("f_score")
-                c["m_score"] = insight.get("m_score")
-                c["b_score"] = insight.get("b_score")
-                c["recency_days"] = insight.get("recency_days")
-                c["frequency"] = insight.get("frequency")
-                c["monetary"] = insight.get("monetary")
-                c["favorite_category"] = insight.get("favorite_category")
-                c["top_categories"] = insight.get("top_categories", [])
-            else:
-                c["segment"] = "boring"
+            self._merge_insight_fields(c, insights.get((sid, cust_id)))
 
         return {
             "total_customers": len(customers),

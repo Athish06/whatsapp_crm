@@ -15,10 +15,12 @@ pre-loaded DataFrames and calls build_customer_profiles(), which returns a
 list of dicts ready for insertion into customer_insights.
 """
 
+import math
 import re
 import logging
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -57,8 +59,8 @@ def tag_premium_products(products_df: pd.DataFrame) -> pd.DataFrame:
     Mark each product as is_premium and is_luxury.
 
     Premium rule (per category):
-        threshold = mean_price + 1.0 * std_price (with fallbacks)
-        is_premium = price > threshold OR product_type == "premium"
+        is_premium = price >= category_quantile(0.80) (when category has >=2 distinct prices)
+                     OR product_type == "premium"
 
     Luxury rule (global):
         is_luxury = price in top 5% of entire store
@@ -79,41 +81,23 @@ def tag_premium_products(products_df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["price"] = 0
 
-    # --- per-category premium threshold ---
-    cat_stats = (
-        df.groupby("category")["price"]
-        .agg(["mean", "std", "count"])
-        .rename(columns={"mean": "cat_mean", "std": "cat_std", "count": "cat_count"})
-    )
-    df = df.join(cat_stats, on="category")
-    
-    thresholds = []
-    for _, row in df.iterrows():
-        mean = row["cat_mean"]
-        std = row["cat_std"]
-        count = row["cat_count"]
-        
-        # Fallback: if category has only 1 item or prices are identical (std = 0)
-        if pd.isna(std) or std == 0 or count <= 1:
-            thresholds.append(mean * 1.15)
-        else:
-            thresholds.append(mean + 1.0 * std)
-            
-    df["premium_threshold"] = thresholds
-    heuristic_premium = (df["price"] > df["premium_threshold"]) | (df.get("product_type") == "premium")
-    
+    cat_q80 = df.groupby("category")["price"].transform(lambda s: s.quantile(0.80))
+    cat_nunique = df.groupby("category")["price"].transform("nunique")
+
+    prod_type_prem = (df.get("product_type") == "premium") if "product_type" in df.columns else pd.Series(False, index=df.index)
+    heuristic_premium = ((df["price"] >= cat_q80) & (cat_nunique > 1) & (df["price"] > 0)) | prod_type_prem
+
     # If is_premium already exists (e.g. loaded from MongoDB with manual overrides), respect it!
     if "is_premium" in df.columns:
-        # Only apply heuristic where manual flag is missing (NaN)
-        df["is_premium"] = df["is_premium"].fillna(heuristic_premium).astype(bool)
+        df["is_premium"] = df["is_premium"].where(df["is_premium"].notna(), heuristic_premium).astype(bool)
     else:
-        df["is_premium"] = heuristic_premium
+        df["is_premium"] = heuristic_premium.astype(bool)
 
     # --- global luxury: top 5% ---
     luxury_cutoff = df["price"].quantile(0.95)
-    df["is_luxury"] = df["price"] >= luxury_cutoff
+    df["is_luxury"] = (df["price"] >= luxury_cutoff) & (df["price"] > 0)
 
-    return df.drop(columns=["cat_mean", "cat_std", "cat_count", "premium_threshold"], errors="ignore")
+    return df
 
 
 def tag_bulk_products(products_df: pd.DataFrame) -> pd.DataFrame:
@@ -138,30 +122,25 @@ def tag_bulk_products(products_df: pd.DataFrame) -> pd.DataFrame:
     heuristic_bulk = name_bulk | unit_bulk | qty_bulk | prod_type_bulk
     
     if "is_bulk" in df.columns:
-        df["is_bulk"] = df["is_bulk"].fillna(heuristic_bulk).astype(bool)
+        df["is_bulk"] = df["is_bulk"].where(df["is_bulk"].notna(), heuristic_bulk).astype(bool)
     else:
-        df["is_bulk"] = heuristic_bulk
+        df["is_bulk"] = heuristic_bulk.astype(bool)
         
     return df
 
 
 
 # ---------------------------------------------------------------------------
-# 2. BEHAVIORAL MAPPING — Category Affinity
+# 2. BEHAVIORAL MAPPING — Normalized Smooth Category Affinity
 # ---------------------------------------------------------------------------
 
-RECENCY_WEIGHTS = [
-    (30, 1.0),    # ≤ 30 days
-    (90, 0.6),    # 31–90 days
-    (float("inf"), 0.2),  # > 90 days
-]
+HALF_LIFE_DAYS = 30.0
+DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
 
 
 def _recency_weight(days: float) -> float:
-    for threshold, weight in RECENCY_WEIGHTS:
-        if days <= threshold:
-            return weight
-    return 0.2
+    """Smooth exponential half-life decay weight in (0, 1]."""
+    return math.exp(-DECAY_LAMBDA * max(0.0, float(days)))
 
 
 def compute_category_affinity(
@@ -169,27 +148,29 @@ def compute_category_affinity(
     today: pd.Timestamp,
 ) -> Dict[str, float]:
     """
-    Affinity(C) = 0.5 * spend_ratio(C) + 0.3 * freq_ratio(C) + 0.2 * recency_weight(C)
+    Convex-combination category affinity:
+      Affinity(C) = 0.5 * spend_ratio(C) + 0.3 * freq_ratio(C) + 0.2 * recency_share(C)
 
-    recency_weight(C) = sum of per-transaction recency weights for transactions in C
+    All three components are normalized to [0, 1] so sum(Affinity(C)) == 1.0.
     """
     if cust_df.empty:
         return {}
 
-    total_spend = cust_df["amount"].sum()
+    total_spend = float(cust_df["amount"].sum())
     total_txn = len(cust_df)
 
     cust_df = cust_df.copy()
     cust_df["days_ago"] = (today - cust_df["purchase_date"]).dt.days.clip(lower=0)
     cust_df["rec_w"] = cust_df["days_ago"].apply(_recency_weight)
+    total_rec_w = float(cust_df["rec_w"].sum())
 
     scores: Dict[str, float] = {}
     for cat, cat_df in cust_df.groupby("category"):
-        spend_ratio = cat_df["amount"].sum() / total_spend if total_spend > 0 else 0
-        freq_ratio = len(cat_df) / total_txn if total_txn > 0 else 0
-        recency_w = cat_df["rec_w"].sum()
+        spend_ratio = float(cat_df["amount"].sum()) / total_spend if total_spend > 0 else 0.0
+        freq_ratio = len(cat_df) / total_txn if total_txn > 0 else 0.0
+        recency_share = float(cat_df["rec_w"].sum()) / total_rec_w if total_rec_w > 0 else 0.0
 
-        affinity = 0.5 * spend_ratio + 0.3 * freq_ratio + 0.2 * recency_w
+        affinity = 0.5 * spend_ratio + 0.3 * freq_ratio + 0.2 * recency_share
         scores[str(cat)] = round(affinity, 4)
 
     return scores
@@ -251,40 +232,84 @@ def _recently_bought(
     return product_flags.get(pid, {}).get("product_name", pid)
 
 
+def _build_lift_cooccurrence_index(all_tx_df: pd.DataFrame) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """
+    Precompute best complementary product_id for every anchor product_id using
+    Market Basket Lift = P(A & B) / (P(A) * P(B)).
+
+    Returns:
+        (same_day_basket_map, customer_history_map)
+    """
+    if all_tx_df.empty:
+        return {}, {}
+
+    def _compute_lift_map(groups) -> Dict[str, str]:
+        baskets = [set(map(str, g)) for g in groups if len(set(g)) >= 1]
+        n_baskets = len(baskets)
+        if n_baskets == 0:
+            return {}
+
+        item_counts: Counter = Counter()
+        pair_counts: Dict[str, Counter] = defaultdict(Counter)
+        for bset in baskets:
+            for a in bset:
+                item_counts[a] += 1
+            if len(bset) >= 2:
+                for a in bset:
+                    for b in bset:
+                        if a != b:
+                            pair_counts[a][b] += 1
+
+        best_map: Dict[str, str] = {}
+        for anchor, neighbors in pair_counts.items():
+            best_pid = None
+            best_score = (-1.0, -1)
+            cnt_a = item_counts[anchor]
+            for cand, co_cnt in neighbors.items():
+                if co_cnt < 2:
+                    continue
+                cnt_b = item_counts[cand]
+                lift = (co_cnt * n_baskets) / float(cnt_a * cnt_b)
+                score = (lift, co_cnt)
+                if score > best_score:
+                    best_score = score
+                    best_pid = cand
+            if best_pid is not None:
+                best_map[anchor] = best_pid
+        return best_map
+
+    tx_dates = all_tx_df.copy()
+    tx_dates["_basket_date"] = tx_dates["purchase_date"].dt.date
+    same_day_groups = tx_dates.groupby(["customer_id", "_basket_date"])["product_id"].apply(list)
+    same_day_map = _compute_lift_map(same_day_groups)
+
+    cust_groups = tx_dates.groupby("customer_id")["product_id"].apply(list)
+    cust_history_map = _compute_lift_map(cust_groups)
+    return same_day_map, cust_history_map
+
+
 def _complementary_product(
     cust_df: pd.DataFrame,
     anchor_product_id: Optional[str],
     all_tx_df: pd.DataFrame,
     product_flags: Dict[str, Dict],
-) -> Optional[str]:
+    basket_index: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     """
-    Most commonly co-purchased product with anchor_product_id (across all customers).
-
-    Strategy:
-      1. Find all transaction dates where anchor_product was bought (by any customer).
-      2. On those dates find the next most-bought product (excluding anchor itself).
+    Find best complementary (product_id, product_name) for anchor_product_id using
+    2-tier customer-scoped Basket Lift (Tier 1: same-day customer basket,
+    Tier 2: cross-visit customer co-occurrence when baskets are single-item rows).
     """
     if anchor_product_id is None or all_tx_df.empty:
-        return None
+        return None, None
 
-    # Dates when anchor was bought store-wide
-    anchor_dates = all_tx_df[all_tx_df["product_id"] == anchor_product_id]["purchase_date"].dt.date.unique()
+    anchor_str = str(anchor_product_id)
+    same_day_map, cust_history_map = basket_index if basket_index is not None else _build_lift_cooccurrence_index(all_tx_df)
 
-    if len(anchor_dates) == 0:
-        return None
-
-    # All transactions on those dates excluding the anchor
-    co_tx = all_tx_df[
-        (all_tx_df["purchase_date"].dt.date.isin(anchor_dates))
-        & (all_tx_df["product_id"] != anchor_product_id)
-    ]
-
-    if co_tx.empty:
-        return None
-
-    # Most frequent co-purchased product
-    top_pid = co_tx["product_id"].value_counts().idxmax()
-    return product_flags.get(top_pid, {}).get("product_name", top_pid)
+    top_pid = same_day_map.get(anchor_str) or cust_history_map.get(anchor_str)
+    if top_pid is None:
+        return None, None
+    return top_pid, product_flags.get(top_pid, {}).get("product_name", top_pid)
 
 
 def _fallback_premium_for_category(
@@ -363,9 +388,9 @@ def build_customer_profiles(
 
     # Build fast lookup: product_id → {product_name, is_premium, is_bulk, is_luxury}
     product_flags: Dict[str, Dict] = {}
+    name_col = _find_col(tagged, ["product_name", "name", "item_name"], "")
     for _, row in tagged.iterrows():
         pid = str(row["product_id"])
-        name_col = _find_col(tagged, ["product_name", "name", "item_name"], "")
         product_flags[pid] = {
             "product_name": str(row[name_col]) if name_col else pid,
             "is_premium": bool(row.get("is_premium", False)),
@@ -379,6 +404,7 @@ def build_customer_profiles(
     tx_df = tx_df.dropna(subset=["purchase_date"])
 
     all_tx_df = tx_df  # reference for co-purchase analysis
+    basket_index = _build_lift_cooccurrence_index(all_tx_df)
 
     docs: List[Dict[str, Any]] = []
 
@@ -390,131 +416,116 @@ def build_customer_profiles(
 
         favorite_category: Optional[str] = None
         if affinity_scores:
-            favorite_category = max(affinity_scores, key=lambda k: affinity_scores[k])
+            known_cats = {k: v for k, v in affinity_scores.items() if k and k.lower() != "unknown"}
+            pool = known_cats if known_cats else affinity_scores
+            favorite_category = max(pool, key=lambda k: pool[k])
 
         # ---- Top categories (for backward compat) ----
         cat_spend = cust_df.groupby("category")["amount"].sum().sort_values(ascending=False)
         top_categories = cat_spend.head(3).index.tolist()
 
         # ---- Favorite premium products ----
-        fav_prem_pid: Optional[str] = None
+        # Keep personal ID separate from store fallback display name so offer matching
+        # never matches offers against products the customer never bought.
+        personal_prem_pid: Optional[str] = None
         fav_prem_name: Optional[str] = None
 
         prem_rows = cust_df[cust_df["product_id"].map(
             lambda p: product_flags.get(p, {}).get("is_premium", False)
         )]
-        # Prefer products in favorite_category first
         prem_in_fav = prem_rows[prem_rows["category"] == favorite_category] if favorite_category else pd.DataFrame()
         search_rows = prem_in_fav if not prem_in_fav.empty else prem_rows
 
         if not search_rows.empty:
             by_spend = search_rows.groupby("product_id")["amount"].sum().sort_values(ascending=False)
-            fav_prem_pid = by_spend.index[0]
-            fav_prem_name = product_flags.get(fav_prem_pid, {}).get("product_name", fav_prem_pid)
+            personal_prem_pid = str(by_spend.index[0])
+            fav_prem_name = product_flags.get(personal_prem_pid, {}).get("product_name", personal_prem_pid)
         else:
-            # Fallback: global best premium in favorite category
-            fav_prem_pid = _fallback_premium_for_category(favorite_category, all_tx_df, product_flags)
-            if fav_prem_pid:
-                fav_prem_name = product_flags.get(fav_prem_pid, {}).get("product_name", fav_prem_pid)
+            fallback_prem_pid = _fallback_premium_for_category(favorite_category, all_tx_df, product_flags)
+            if fallback_prem_pid:
+                fav_prem_name = product_flags.get(fallback_prem_pid, {}).get("product_name", fallback_prem_pid)
 
-        # Fallback if no premium product in favorite category exists
         if fav_prem_name is None:
-            # Try global premium fallback across the entire shop
             global_prem_tx = all_tx_df[all_tx_df["product_id"].map(lambda p: product_flags.get(p, {}).get("is_premium", False))]
             if not global_prem_tx.empty:
-                fav_prem_pid = global_prem_tx.groupby("product_id")["amount"].sum().idxmax()
-                fav_prem_name = product_flags.get(fav_prem_pid, {}).get("product_name", fav_prem_pid)
+                gp_pid = str(global_prem_tx.groupby("product_id")["amount"].sum().idxmax())
+                fav_prem_name = product_flags.get(gp_pid, {}).get("product_name", gp_pid)
 
         # ---- Second favorite premium ----
         second_prem_name: Optional[str] = None
         if not search_rows.empty:
             by_spend = search_rows.groupby("product_id")["amount"].sum().sort_values(ascending=False)
             if len(by_spend) >= 2:
-                second_pid = by_spend.index[1]
+                second_pid = str(by_spend.index[1])
                 second_prem_name = product_flags.get(second_pid, {}).get("product_name", second_pid)
-            elif fav_prem_pid:
-                # Try other categories for 2nd premium
-                other_prem = prem_rows[prem_rows["product_id"] != fav_prem_pid]
+            elif personal_prem_pid:
+                other_prem = prem_rows[prem_rows["product_id"] != personal_prem_pid]
                 if not other_prem.empty:
-                    s_pid = other_prem.groupby("product_id")["amount"].sum().idxmax()
+                    s_pid = str(other_prem.groupby("product_id")["amount"].sum().idxmax())
                     second_prem_name = product_flags.get(s_pid, {}).get("product_name", s_pid)
 
         if second_prem_name is None:
-            # Fallback to the second global best-selling premium product in their favorite category
             if favorite_category:
                 cat_tx = all_tx_df[all_tx_df["category"] == favorite_category]
                 prem_cat_tx = cat_tx[cat_tx["product_id"].map(lambda p: product_flags.get(p, {}).get("is_premium", False))]
-                if fav_prem_pid:
-                    prem_cat_tx = prem_cat_tx[prem_cat_tx["product_id"] != fav_prem_pid]
+                if personal_prem_pid:
+                    prem_cat_tx = prem_cat_tx[prem_cat_tx["product_id"] != personal_prem_pid]
                 if not prem_cat_tx.empty:
-                    top_pid = prem_cat_tx.groupby("product_id")["amount"].sum().idxmax()
+                    top_pid = str(prem_cat_tx.groupby("product_id")["amount"].sum().idxmax())
                     second_prem_name = product_flags.get(top_pid, {}).get("product_name", top_pid)
-            
-            # If STILL None, fallback to the second global best-selling premium product across the store
+
             if second_prem_name is None:
                 global_prem_tx = all_tx_df[all_tx_df["product_id"].map(lambda p: product_flags.get(p, {}).get("is_premium", False))]
-                if fav_prem_pid:
-                    global_prem_tx = global_prem_tx[global_prem_tx["product_id"] != fav_prem_pid]
+                if personal_prem_pid:
+                    global_prem_tx = global_prem_tx[global_prem_tx["product_id"] != personal_prem_pid]
                 if not global_prem_tx.empty:
-                    top_pid = global_prem_tx.groupby("product_id")["amount"].sum().idxmax()
+                    top_pid = str(global_prem_tx.groupby("product_id")["amount"].sum().idxmax())
                     second_prem_name = product_flags.get(top_pid, {}).get("product_name", top_pid)
 
         # ---- Favorite bulk product ----
         bulk_name = _best_bulk(cust_df, product_flags)
-        # Capture bulk product ID for matching engine
-        bulk_pid = None
+        bulk_pid: Optional[str] = None
         bulk_rows_for_pid = cust_df[cust_df["product_id"].map(
             lambda p: product_flags.get(p, {}).get("is_bulk", False)
         )]
         if not bulk_rows_for_pid.empty:
-            bulk_pid = bulk_rows_for_pid.groupby("product_id")["quantity"].sum().idxmax()
+            bulk_pid = str(bulk_rows_for_pid.groupby("product_id")["quantity"].sum().idxmax())
         if bulk_name is None:
             bulk_name = _fallback_bulk_global(all_tx_df, product_flags)
 
-        # ---- Top N product IDs for offer matching engine ----
+        # ---- Top N product IDs for offer matching engine (ordered by quantity, include all personal top items) ----
         cust_segment = segment_map.get(str(cust_id), "boring") if segment_map else "boring"
         n_products = TOP_N_BY_SEGMENT.get(cust_segment, DEFAULT_TOP_N)
         all_product_counts = cust_df.groupby("product_id")["quantity"].sum().sort_values(ascending=False)
-        exclude_pids = {fav_prem_pid, bulk_pid} - {None}
-        top_n_product_ids = [pid for pid in all_product_counts.index if pid not in exclude_pids][:n_products]
+        top_n_product_ids = [str(pid) for pid in all_product_counts.index][:n_products]
 
         # ---- Recently bought ----
         recent_name = _recently_bought(cust_df, product_flags)
 
-        # ---- Complementary product ----
-        # Anchor = favorite_premium_product's product_id (or favorite bulk product)
-        anchor_pid = fav_prem_pid
-        if anchor_pid is None:
-            # Try to get anchor from bulk
-            bulk_rows = cust_df[cust_df["product_id"].map(
-                lambda p: product_flags.get(p, {}).get("is_bulk", False)
-            )]
-            if not bulk_rows.empty:
-                anchor_pid = bulk_rows.groupby("product_id")["quantity"].sum().idxmax()
-
-        # If STILL None, use their most purchased product as anchor!
+        # ---- Complementary product (Basket Lift) ----
+        anchor_pid = personal_prem_pid or bulk_pid
         if anchor_pid is None and not cust_df.empty:
-            anchor_pid = cust_df.groupby("product_id")["quantity"].sum().idxmax()
+            anchor_pid = str(cust_df.groupby("product_id")["quantity"].sum().idxmax())
 
-        complementary_name = _complementary_product(cust_df, anchor_pid, all_tx_df, product_flags)
+        comp_pid, complementary_name = _complementary_product(
+            cust_df, anchor_pid, all_tx_df, product_flags, basket_index=basket_index
+        )
         if complementary_name is None:
-            # Fallback to the overall best-selling product in their favorite category (excluding anchor)
             if favorite_category:
                 cat_tx = all_tx_df[all_tx_df["category"] == favorite_category]
                 if anchor_pid:
                     cat_tx = cat_tx[cat_tx["product_id"] != anchor_pid]
                 if not cat_tx.empty:
-                    top_pid = cat_tx.groupby("product_id")["quantity"].sum().idxmax()
-                    complementary_name = product_flags.get(top_pid, {}).get("product_name", top_pid)
-            
-            # If STILL None, fallback to global top product in the shop (excluding anchor)
+                    comp_pid = str(cat_tx.groupby("product_id")["quantity"].sum().idxmax())
+                    complementary_name = product_flags.get(comp_pid, {}).get("product_name", comp_pid)
+
             if complementary_name is None and not all_tx_df.empty:
                 global_tx = all_tx_df
                 if anchor_pid:
                     global_tx = global_tx[global_tx["product_id"] != anchor_pid]
                 if not global_tx.empty:
-                    top_pid = global_tx.groupby("product_id")["quantity"].sum().idxmax()
-                    complementary_name = product_flags.get(top_pid, {}).get("product_name", top_pid)
+                    comp_pid = str(global_tx.groupby("product_id")["quantity"].sum().idxmax())
+                    complementary_name = product_flags.get(comp_pid, {}).get("product_name", comp_pid)
 
         # ---- Fav items (top 5 by total quantity, backward compat) ----
         fav_items_series = cust_df.groupby("product_id")["quantity"].sum().sort_values(ascending=False).head(5)
@@ -554,8 +565,9 @@ def build_customer_profiles(
             "recently_bought_product": recent_name,
             "complementary_product": complementary_name,
             # ===== MATCHING ENGINE FIELDS =====
-            "favorite_premium_product_id": fav_prem_pid,
+            "favorite_premium_product_id": personal_prem_pid,
             "favorite_bulk_product_id": bulk_pid,
+            "complementary_product_id": comp_pid,
             "top_n_product_ids": top_n_product_ids,
             # ================================
             "category_affinity_scores": affinity_scores,

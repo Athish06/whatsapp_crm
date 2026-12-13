@@ -9,15 +9,39 @@ const api = axios.create({
   withCredentials: true,  // CRITICAL: Enables sending and receiving cookies
 });
 
-// Global interceptor to handle expired/cleared cookies
+// Attach per-tab Bearer token alongside HTTP-only session cookie (cleared on tab close / logout)
+api.interceptors.request.use((config) => {
+  const token = sessionStorage.getItem('auth_token');
+  if (token && !config.headers?.Authorization) {
+    config.headers = config.headers || {};
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Global interceptor to handle expired/cleared sessions
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    // If any request gets a 401 Unauthorized, the cookie is missing or expired
-    if (error.response && error.response.status === 401) {
+    const reqUrl = error.config?.url || '';
+    const isAuthCheckOrSubmit =
+      reqUrl.includes('/auth/me') ||
+      reqUrl.includes('/auth/login') ||
+      reqUrl.includes('/auth/register') ||
+      reqUrl.includes('/auth/logout');
+
+    if (error.response && error.response.status === 401 && !isAuthCheckOrSubmit) {
+      sessionStorage.removeItem('auth_token');
+      sessionStorage.removeItem('auth_user');
       sessionStorage.removeItem('isAuthenticated');
-      // Redirect to login if not already there
-      if (window.location.pathname !== '/' && window.location.pathname !== '/register') {
+      localStorage.removeItem('auth_token');
+      localStorage.removeItem('auth_user');
+      localStorage.removeItem('isAuthenticated');
+      if (
+        window.location.pathname !== '/' &&
+        window.location.pathname !== '/register' &&
+        window.location.pathname !== '/forgot-password'
+      ) {
         window.location.href = '/';
       }
     }
@@ -29,6 +53,7 @@ export default api;
 
 // API endpoints for authentication
 export const authAPI = {
+  me: () => api.get('/auth/me'),
   login: (email, password) => api.post('/auth/login', { email, password }),
   register: (email, password, full_name) => api.post('/auth/register', { email, password, full_name }),
   logout: () => api.post('/auth/logout'),
@@ -130,6 +155,7 @@ export const batchesAPI = {
   // ── Queue Item Actions (DLQ Resolution) ──
   requeueItem: (itemId) => api.post(`/batches/queue/${itemId}/requeue`),
   resolveItem: (itemId) => api.post(`/batches/queue/${itemId}/resolve`),
+  getWorkerHealth: () => api.get('/health/worker'),
 };
 
 // API endpoints for files
@@ -155,7 +181,8 @@ export const offersAPI = {
   get:          (shopId, offerId)        => api.get(`/shops/${shopId}/offers/${offerId}`),
   update:       (shopId, offerId, data)  => api.put(`/shops/${shopId}/offers/${offerId}`, data),
   delete:       (shopId, offerId)        => api.delete(`/shops/${shopId}/offers/${offerId}`),
-  matchPreview: (shopId)                 => api.get(`/shops/${shopId}/offers/match`),
+  matchPreview: (shopId, enableUpsell = false) =>
+    api.get(`/shops/${shopId}/offers/match`, { params: { enable_upsell: enableUpsell } }),
   uploadCSV:    (shopId, file)           => {
     const formData = new FormData();
     formData.append('file', file);

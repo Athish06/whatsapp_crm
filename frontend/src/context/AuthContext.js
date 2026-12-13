@@ -1,5 +1,4 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
-import axios from 'axios';
 import { authAPI } from '../lib/api';
 
 const AuthContext = createContext(null);
@@ -12,52 +11,101 @@ export const useAuth = () => {
   return context;
 };
 
+const clearStoredAuth = () => {
+  sessionStorage.removeItem('auth_token');
+  sessionStorage.removeItem('auth_user');
+  sessionStorage.removeItem('isAuthenticated');
+  // Also purge any legacy localStorage auth keys so closed tabs never stay logged in
+  localStorage.removeItem('auth_token');
+  localStorage.removeItem('auth_user');
+  localStorage.removeItem('isAuthenticated');
+};
+
+const persistStoredAuth = (userData, accessToken = null) => {
+  // Use sessionStorage so token survives page refresh in this tab,
+  // but is automatically cleared when the tab is closed.
+  if (accessToken) {
+    sessionStorage.setItem('auth_token', accessToken);
+  }
+  if (userData) {
+    sessionStorage.setItem('auth_user', JSON.stringify(userData));
+  }
+  sessionStorage.setItem('isAuthenticated', 'true');
+  localStorage.removeItem('auth_token');
+  localStorage.removeItem('auth_user');
+  localStorage.removeItem('isAuthenticated');
+};
+
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(null);
+  const [user, setUser] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem('auth_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
   const [loading, setLoading] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
-  // Initialize auth state on component mount
+  // Initialize and verify auth state on page load / refresh
   useEffect(() => {
-    // Check if user is already authenticated by making a request
-    // If the cookie exists, the request will succeed
     const checkAuth = async () => {
-      try {
-        const authFlag = sessionStorage.getItem('isAuthenticated');
-        if (authFlag === 'true') {
-          setIsAuthenticated(true);
-        } else {
-          setIsAuthenticated(false);
-          setUser(null);
-        }
-      } catch (error) {
+      const hasTabSession =
+        Boolean(sessionStorage.getItem('auth_token')) ||
+        sessionStorage.getItem('isAuthenticated') === 'true';
+
+      if (!hasTabSession) {
+        // Tab was closed (or new tab opened): clear any lingering cookie/storage token
+        clearStoredAuth();
+        authAPI.logout().catch(() => {});
         setIsAuthenticated(false);
         setUser(null);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const res = await authAPI.me();
+        const meUser = { user_id: res.data?.user_id, email: res.data?.email };
+        persistStoredAuth(meUser);
+        setUser(meUser);
+        setIsAuthenticated(true);
+      } catch (error) {
+        const statusCode = error?.response?.status;
+        if (statusCode === 401 || statusCode === 403) {
+          clearStoredAuth();
+          setIsAuthenticated(false);
+          setUser(null);
+        } else {
+          // Transient network/server restart during refresh: keep existing tab session
+          setIsAuthenticated(true);
+        }
       } finally {
         setLoading(false);
       }
     };
-    
+
     checkAuth();
   }, []);
 
   /**
    * Login user with email and password.
-   * JWT token is stored in HTTP-only cookie by backend.
+   * Stores JWT in HTTP-only cookie and persists Bearer fallback in localStorage.
    */
   const login = async (email, password) => {
     try {
       const response = await authAPI.login(email, password);
       const { access_token } = response.data;
-      
-      // Token is automatically stored in HTTP-only cookie by the backend
-      // We track authentication state in React and sessionStorage
-      sessionStorage.setItem('isAuthenticated', 'true');
-      setUser({ email });
+      const userObj = { email };
+
+      persistStoredAuth(userObj, access_token);
+      setUser(userObj);
       setIsAuthenticated(true);
-      
+
       return response.data;
     } catch (error) {
+      clearStoredAuth();
       setIsAuthenticated(false);
       setUser(null);
       throw error;
@@ -66,21 +114,20 @@ export const AuthProvider = ({ children }) => {
 
   /**
    * Register new user.
-   * JWT token is stored in HTTP-only cookie by backend.
    */
   const register = async (email, password, full_name) => {
     try {
       const response = await authAPI.register(email, password, full_name);
       const { access_token } = response.data;
-      
-      // Token is automatically stored in HTTP-only cookie by the backend
-      // We track authentication state in React and sessionStorage
-      sessionStorage.setItem('isAuthenticated', 'true');
-      setUser({ email, full_name });
+      const userObj = { email, full_name };
+
+      persistStoredAuth(userObj, access_token);
+      setUser(userObj);
       setIsAuthenticated(true);
-      
+
       return response.data;
     } catch (error) {
+      clearStoredAuth();
       setIsAuthenticated(false);
       setUser(null);
       throw error;
@@ -88,8 +135,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   /**
-   * Logout user and clear authentication.
-   * Backend will clear the HTTP-only cookie.
+   * Logout user and clear all auth tokens/cookies.
    */
   const logout = async () => {
     try {
@@ -97,8 +143,7 @@ export const AuthProvider = ({ children }) => {
     } catch (error) {
       console.error('Logout error:', error);
     } finally {
-      // Clear local state regardless of backend response
-      sessionStorage.removeItem('isAuthenticated');
+      clearStoredAuth();
       setUser(null);
       setIsAuthenticated(false);
     }

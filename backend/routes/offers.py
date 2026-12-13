@@ -99,16 +99,17 @@ async def list_offers(
 @router.get("/{shop_id}/offers/match")
 async def preview_offer_match(
     shop_id: str,
+    enable_upsell: bool = Query(False),
     current_user: dict = Depends(get_current_user),
     svc: OffersService = Depends(_offers_service),
 ):
     """
-    Run the Composite Affinity Rank engine and return a preview of which
+    Run the 3-Stage Scored Offer Matching engine and return a preview of which
     customers are matched to which offers.
     """
     user_id = current_user.get("user_id") or current_user.get("id")
     try:
-        preview = await svc.get_match_preview(shop_id, user_id)
+        preview = await svc.get_match_preview(shop_id, user_id, enable_upsell=enable_upsell)
         return preview
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -140,7 +141,7 @@ async def update_offer(
 ):
     """Update an existing offer."""
     user_id = current_user.get("user_id") or current_user.get("id")
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    updates = body.model_dump(exclude_unset=True)
     updated = await svc.update_offer(offer_id, user_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail="Offer not found")

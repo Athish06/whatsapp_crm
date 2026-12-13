@@ -24,8 +24,9 @@ async def create_template(
         template_data.name,
         template_data.content,
         user_id,
-        template_data.segment,
+        template_data.segment or "all",
         shop_id=template_data.shop_id,
+        segments=template_data.segments,
     )
     return MessageTemplateResponse(**template)
 
@@ -77,26 +78,28 @@ async def delete_template(
     return {"message": "Template deleted successfully"}
 
 
-@router.put("/{template_id}")
+@router.put("/{template_id}", response_model=MessageTemplateResponse)
 async def update_template(
     template_id: str,
     template_data: MessageTemplateCreate,
     current_user: dict = Depends(get_current_user),
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
-    """Update an existing template."""
+    """Update an existing template in place (preserving template UUID)."""
     service = TemplateService(db)
     user_id = current_user.get("user_id") or current_user.get("id")
-    existing = await service.get_template(template_id, user_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Template not found")
-    await service.delete_template(template_id, user_id)
-    template = await service.create_template(
-        template_data.name,
-        template_data.content,
-        user_id,
-        template_data.segment,
+    update_shop = "shop_id" in getattr(template_data, "model_fields_set", set())
+    template = await service.update_template(
+        template_id=template_id,
+        user_id=user_id,
+        name=template_data.name,
+        content=template_data.content,
+        segment=template_data.segment or "all",
+        segments=template_data.segments,
         shop_id=template_data.shop_id,
+        update_shop_id=update_shop,
     )
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found")
     return MessageTemplateResponse(**template)
 

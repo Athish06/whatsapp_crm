@@ -26,12 +26,17 @@ import pandas as pd
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from utils.level2_profiler import build_customer_profiles
+from utils.classifier import compute_dynamic_rfm_b
 from schemas import CustomerCategory
 
 logger = logging.getLogger(__name__)
 
 
-async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> int:
+async def recalculate_all_insights(
+    db: AsyncIOMotorDatabase,
+    shop_id: str,
+    reference_date: Optional[pd.Timestamp] = None,
+) -> int:
     """
     Master insight computation pipeline.
 
@@ -98,10 +103,20 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
     elif "price" not in products_df.columns:
         products_df["price"] = 0
 
-    # ── Step 3: Compute foundational metrics per customer ──────────────────
-    today = tx_df["purchase_date"].max()
-    if pd.isna(today):
-        today = pd.Timestamp.now()
+    # ── Step 3: Compute foundational metrics per customer (strictly shop-scoped) ──
+    shop_doc = await db.shops.find_one({"id": shop_id}, {"_id": 0, "upload_cycle": 1})
+    upload_cycle = (shop_doc or {}).get("upload_cycle", "monthly")
+
+    tx_max = tx_df["purchase_date"].max()
+    if pd.isna(tx_max):
+        tx_max = pd.Timestamp.now()
+    today = reference_date if (reference_date is not None and not pd.isna(reference_date)) else tx_max
+
+    # Track data staleness honestly without distorting historical CSV snapshots
+    now_naive = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    tx_max_naive = tx_max.tz_localize(None) if getattr(tx_max, "tzinfo", None) is not None else tx_max
+    data_staleness_days = max(0, int((now_naive - tx_max_naive).days))
+    snapshot_date_iso = tx_max_naive.isoformat()
 
     agg_df = tx_df.groupby("customer_id").agg(
         recency_date=("purchase_date", "max"),
@@ -114,23 +129,37 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
     agg_df["recency_days"] = (today - agg_df["recency_date"]).dt.days.clip(lower=0)
     agg_df["recency_raw"] = agg_df["recency_days"]
 
-    # Bulkiness = avg items per transaction row
-    agg_df["bulkiness"] = (agg_df["total_quantity"] / agg_df["purchase_count"]).fillna(0)
+    # Bulkiness = avg items per unique visit day (not per CSV line item)
+    agg_df["bulkiness"] = (
+        agg_df["total_quantity"] / agg_df["frequency"].clip(lower=1)
+    ).fillna(0)
 
-    # ── Step 4: Level 1 — RFM Quintile Scoring ────────────────────────────
-    agg_df = _compute_rfm_scores(agg_df)
+    # Compute Inter-Purchase Time (IPT) gaps from real repeat visit dates
+    cust_gaps: Dict[str, float] = {}
+    all_gaps: List[int] = []
+    for cid, grp in tx_df.groupby("customer_id"):
+        dates = sorted(grp["purchase_date"].dt.normalize().unique())
+        if len(dates) >= 2:
+            diffs = [int((dates[k] - dates[k - 1]).days) for k in range(1, len(dates))]
+            pos_diffs = [d for d in diffs if d > 0]
+            if pos_diffs:
+                all_gaps.extend(pos_diffs)
+                cust_gaps[str(cid)] = float(np.median(pos_diffs))
+    g_store = float(np.median(all_gaps)) if all_gaps else None
 
-    # BUG #4 & #6 FIX: Fetch old insights to get previous_segment
-    old_insights_cursor = db.customer_insights.find({"shop_id": shop_id}, {"customer_id": 1, "segment": 1})
+    # Fetch old insights BEFORE segmentation so previous_segment churn velocity works
+    old_insights_cursor = db.customer_insights.find(
+        {"shop_id": shop_id}, {"customer_id": 1, "segment": 1}
+    )
     old_segments = {doc["customer_id"]: doc.get("segment") async for doc in old_insights_cursor}
     agg_df["previous_segment"] = agg_df["customer_id"].astype(str).map(old_segments)
 
-    # Store average bulkiness for waterfall
-    store_avg_bulkiness = agg_df["bulkiness"].mean()
-
-    # Waterfall segmentation — pass store_avg_bulkiness for Potential Bulk threshold
-    agg_df["segment"] = agg_df.apply(
-        lambda row: _waterfall_segment(row, store_avg_bulkiness), axis=1
+    # ── Step 4: Level 1 — Dynamic Percentile RFM+B Scoring & Segmentation ──
+    agg_df, seg_meta = compute_dynamic_rfm_b(
+        agg_df,
+        cust_gaps=cust_gaps,
+        g_store=g_store,
+        upload_cycle=upload_cycle,
     )
 
     # ── Step 5: Level 2 — Behavioral Profiling ────────────────────────────
@@ -171,13 +200,21 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
             "monetary": float(row["monetary"]),
             "purchase_count": int(row["purchase_count"]),
             "total_quantity": int(row["total_quantity"]),
+            "bulkiness": round(float(row["bulkiness"]), 4),
 
-            # ── Level 1 Scores ──
+            # ── Level 1 Scores & Dynamic Percentiles ──
             "r_score": int(row["r_score"]),
             "f_score": int(row["f_score"]),
             "m_score": int(row["m_score"]),
             "b_score": int(row["b_score"]),
             "rfm_score": int(row["rfm_score"]),
+            "p_r": round(float(row["p_r"]), 4),
+            "p_f": round(float(row["p_f"]), 4),
+            "p_m": round(float(row["p_m"]), 4),
+            "p_b": round(float(row["p_b"]), 4),
+            "value_score": round(float(row["value_score"]), 4),
+            "churn_threshold_days": float(row["churn_threshold_days"]),
+            "is_churning": bool(row["is_churning"]),
             "segment": row["segment"],
             "previous_segment": row["previous_segment"],
             "segment_changed": (row["previous_segment"] != row["segment"]) if row["previous_segment"] else False,
@@ -190,9 +227,10 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
             "recently_bought_product": behavior.get("recently_bought_product"),
             "complementary_product": behavior.get("complementary_product"),
 
-            # ── Matching Engine Fields (Phase 1-4 of offer waterfall) ──
+            # ── Matching Engine Fields ──
             "favorite_premium_product_id": behavior.get("favorite_premium_product_id"),
             "favorite_bulk_product_id": behavior.get("favorite_bulk_product_id"),
+            "complementary_product_id": behavior.get("complementary_product_id"),
             "top_n_product_ids": behavior.get("top_n_product_ids", []),
 
             # ── Analytics extras ──
@@ -205,6 +243,9 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
             "last_purchase_date": behavior.get("last_purchase_date"),
 
             # ── Metadata ──
+            "snapshot_date": snapshot_date_iso,
+            "data_staleness_days": data_staleness_days,
+            "segmentation_method": seg_meta.get("method", "Adaptive Percentile RFM+B (Option A)"),
             "last_calculated_at": now_iso,
             "updated_at": now_iso,                        # NEW per spec
         }
@@ -241,94 +282,6 @@ async def recalculate_all_insights(db: AsyncIOMotorDatabase, shop_id: str) -> in
     # directly from customer_insights for priority routing.
 
     return len(insight_docs)
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# Private helpers
-# ────────────────────────────────────────────────────────────────────────────
-
-def _compute_rfm_scores(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute R, F, M, B quintile scores (1-5) using rank-based method."""
-
-    # ── Recency Score (lower days = more recent = better = 5) ──
-    # Rank-based quintile: bottom 20% of days (most recent) → score 5
-    df["recency_rank"] = df["recency_raw"].rank(method="average")
-    df["r_score"] = _safe_qcut(df["recency_rank"], labels_asc=[5, 4, 3, 2, 1])
-
-    # ── Frequency Score (higher visit count = better = 5) ──
-    df["f_rank"] = df["frequency"].rank(method="average")
-    df["f_score"] = _safe_qcut(df["f_rank"], labels_asc=[1, 2, 3, 4, 5])
-
-    # ── Monetary Score (log-damped, higher spend = better = 5) ──
-    df["monetary_log"] = np.log1p(df["monetary"])
-    df["m_rank"] = df["monetary_log"].rank(method="average")
-    df["m_score"] = _safe_qcut(df["m_rank"], labels_asc=[1, 2, 3, 4, 5])
-
-    # ── Bulkiness Score (higher avg basket = better = 5) ──
-    df["b_rank"] = df["bulkiness"].rank(method="average")
-    df["b_score"] = _safe_qcut(df["b_rank"], labels_asc=[1, 2, 3, 4, 5])
-
-    # Force int
-    for col in ["r_score", "f_score", "m_score", "b_score"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(3).astype(int)
-
-    df["rfm_score"] = df["r_score"] + df["f_score"] + df["m_score"]
-    df["rfm_score"] = pd.to_numeric(df["rfm_score"], errors="coerce").fillna(9).astype(int)
-
-    return df
-
-
-def _safe_qcut(series: pd.Series, labels_asc: list, q: int = 5) -> pd.Series:
-    """Robust quintile cut with fallback to pd.cut and then constant."""
-    try:
-        return pd.qcut(series, q=q, labels=labels_asc, duplicates="drop").astype(int)
-    except (ValueError, TypeError):
-        try:
-            return pd.cut(series, bins=q, labels=labels_asc, include_lowest=True).astype(int)
-        except Exception:
-            return pd.Series(3, index=series.index)
-
-
-def _waterfall_segment(row, store_avg_bulkiness: float = 0.0) -> str:
-    """
-    Enhanced Self-Balancing 5-Tier Waterfall.
-
-    Rules (evaluated top-to-bottom; first match wins):
-      1. VIP         — total >= 12 AND (m >= 4 OR f == 5)
-      2. At-Risk     — r == 1 AND total > 4
-      3. Potential Bulk — 5 <= total <= 11 AND bulkiness > store_avg_bulkiness
-      4. Loyal Frequent — total >= 5 AND f >= 3 AND f >= m
-      5. Boring      — catch-all
-    """
-    total = int(row["rfm_score"])
-    r = int(row["r_score"])
-    f = int(row["f_score"])
-    m = int(row["m_score"])
-    bulk = float(row.get("bulkiness", 0.0))
-
-    # ── Rule 1: VIP Champions (Frequency Override) ──
-    # Catches highest spenders AND highly frequent daily shoppers
-    if total >= 12 and (m >= 4 or f == 5):
-        return CustomerCategory.VIP.value
-
-    # ── Rule 2: At-Risk Churn (tightened to bottom-20% recency only) ──
-    # r == 1 means coldest 20% of the dataset — historically valuable but gone cold
-    elif r == 1 and total > 4:
-        return CustomerCategory.AT_RISK.value
-
-    # ── Rule 3: Potential Bulk Pantry Stockers ──
-    # Moderate engagement BUT buys significantly more items per basket than store average
-    elif 5 <= total <= 11 and bulk > store_avg_bulkiness:
-        return CustomerCategory.POTENTIAL_BULK.value
-
-    # ── Rule 4: Loyal Frequent Daily Habit (floor lowered to total >= 5) ──
-    # Rescues regular foot-traffic from falling into Boring bucket
-    elif total >= 5 and f >= 3 and f >= m:
-        return CustomerCategory.LOYAL_FREQUENT.value
-
-    # ── Rule 5: Boring Baseline Catch-All ──
-    else:
-        return CustomerCategory.BORING.value
 
 
 async def migrate_behavior_to_insights(db: AsyncIOMotorDatabase) -> Dict[str, Any]:

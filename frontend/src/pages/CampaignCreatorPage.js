@@ -2,20 +2,42 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link, useLocation } from 'react-router-dom';
 import { Send, MessageCircle, Calendar, Hash, Plus, ArrowLeft, Users, Settings, TrendingUp } from 'lucide-react';
 import { toast } from 'sonner';
-import { shopsAPI, templatesAPI, customersAPI, batchesAPI, offersAPI } from '../lib/api';
+import api, { shopsAPI, templatesAPI, customersAPI, batchesAPI, offersAPI } from '../lib/api';
 
 /* WhatsApp-style Bubble */
-const WhatsAppBubble = ({ message, segment, color }) => (
+const WhatsAppBubble = ({ message, segment, color, warning, tip, matchedCount }) => (
   <div className="mb-4">
     <div className="flex items-center gap-2 mb-1">
       <span className="text-xs font-semibold uppercase tracking-wider" style={{ color }}>{segment}</span>
+      {typeof matchedCount === 'number' && (
+        <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#3ECF8E]/15 text-[#3ECF8E] border border-[#3ECF8E]/30 font-mono">
+          {matchedCount} offer{matchedCount === 1 ? '' : 's'} matched
+        </span>
+      )}
     </div>
-    <div className="relative bg-[#005C4B] text-white text-sm px-4 py-3 rounded-xl rounded-tl-sm max-w-sm shadow-lg" style={{ whiteSpace: 'pre-wrap' }}>
-      {message}
+    <div className="relative bg-[#005C4B] text-white text-sm px-4 py-3 rounded-xl rounded-tl-sm max-w-md shadow-lg whitespace-pre-wrap leading-relaxed">
+      {message ? (
+        message.split('\n').map((line, i, arr) => (
+          <React.Fragment key={i}>
+            {line.split(/(\*[^*]+\*)/g).map((part, j) =>
+              part.startsWith('*') && part.endsWith('*') ? <strong key={j}>{part.slice(1, -1)}</strong> : part
+            )}
+            {i < arr.length - 1 && <br />}
+          </React.Fragment>
+        ))
+      ) : (
+        <span className="text-white/60 italic">(Empty message — add offers or fallback text)</span>
+      )}
       <div className="text-[10px] text-white/50 text-right mt-1">Preview ✓✓</div>
       {/* tail */}
       <div className="absolute top-0 -left-2 w-0 h-0 border-t-[10px] border-t-[#005C4B] border-l-[10px] border-l-transparent" />
     </div>
+    {warning && (
+      <p className="mt-1.5 text-xs text-[#F59E0B]">{warning}</p>
+    )}
+    {tip && (
+      <p className="mt-1 text-xs text-[#C4B5FD]">💡 {tip}</p>
+    )}
   </div>
 );
 
@@ -28,18 +50,27 @@ const CampaignCreatorPage = () => {
   const [step, setStep] = useState(savedState.step || 1);
   const [campaignName, setCampaignName] = useState(savedState.campaignName || '');
 
-  // Template strategy
-  const [templateStrategy, setTemplateStrategy] = useState('ai');
-  const [fixedProduct, setFixedProduct] = useState('');
+  // Offer & Template strategy ('automated' | 'fixed')
+  const [templateStrategy, setTemplateStrategy] = useState(
+    savedState.templateStrategy === 'fixed' ? 'fixed' : 'automated'
+  );
+  const [fixedProduct, setFixedProduct] = useState(savedState.fixedProduct || '');
+  const [fixedOfferId, setFixedOfferId] = useState(savedState.fixedOfferId || '');
+  const [fixedDiscount, setFixedDiscount] = useState(savedState.fixedDiscount || '');
 
   // Real data
   const [shop, setShop] = useState(null);
   const [templates, setTemplates] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [products, setProducts] = useState([]);
   const [segmentCounts, setSegmentCounts] = useState({});
   const [loading, setLoading] = useState(true);
 
-  // Segment → Template mapping
+  // Live backend Step 3 hydration previews
+  const [hydrationPreviews, setHydrationPreviews] = useState([]);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  // Segment → Template & Offer mapping
   const segmentKeys = ['vip', 'at_risk', 'potential_bulk', 'loyal_frequent', 'boring'];
   const [segmentTemplates, setSegmentTemplates] = useState(savedState.segmentTemplates || {
     vip: '', at_risk: '', potential_bulk: '', loyal_frequent: '', boring: ''
@@ -67,6 +98,8 @@ const CampaignCreatorPage = () => {
           campaignName,
           templateStrategy,
           fixedProduct,
+          fixedOfferId,
+          fixedDiscount,
           segmentTemplates,
           segmentOffers,
           scheduledTime,
@@ -81,15 +114,17 @@ const CampaignCreatorPage = () => {
   useEffect(() => {
     const loadData = async () => {
       try {
-        const [shopRes, templatesRes, customersRes, offersRes] = await Promise.all([
+        const [shopRes, templatesRes, customersRes, offersRes, productsRes] = await Promise.all([
           shopsAPI.getDetail(shopId),
           templatesAPI.list(shopId),
           customersAPI.list(shopId),
-          offersAPI.list(shopId, true)
+          offersAPI.list(shopId, true),
+          api.get(`/shops/${shopId}/products`).catch(() => ({ data: { products: [] } })),
         ]);
         setShop(shopRes.data);
         setTemplates(templatesRes.data.templates || []);
         setOffers(offersRes.data.offers || []);
+        setProducts(productsRes.data.products || []);
 
         const custs = customersRes.data.customers || [];
         setCustomers(custs);
@@ -111,65 +146,76 @@ const CampaignCreatorPage = () => {
     if (shopId) loadData();
   }, [shopId]);
 
-  // Hydration preview: pick a sample customer per segment and fill in the template
-  const getHydrationPreviews = () => {
-    const previews = [];
+  // Fetch exact backend hydration previews when entering Step 3
+  useEffect(() => {
+    if (step !== 3 || !shopId) return;
     const previewSegments = [
       { key: 'vip', label: 'VIP Champions', color: '#F59E0B' },
       { key: 'at_risk', label: 'At-Risk', color: '#EF4444' },
       { key: 'potential_bulk', label: 'Potential (Bulk)', color: '#8B5CF6' },
       { key: 'loyal_frequent', label: 'Loyal (Frequent)', color: '#3B82F6' },
       { key: 'boring', label: 'Occasional', color: '#6B7280' },
-
     ];
 
-    for (const seg of previewSegments) {
-      const templateId = segmentTemplates[seg.key];
-      const template = templates.find(t => t.id === templateId);
-      if (!template) continue;
+    const activeSegments = previewSegments.filter(seg => {
+      const tpl = templates.find(t => t.id === segmentTemplates[seg.key]);
+      const hasCust = customers.some(c => (c.segment || c.category || 'boring') === seg.key);
+      return tpl && hasCust;
+    });
 
-      const sampleCustomer = customers.find(c => (c.segment || c.category || 'boring') === seg.key);
-      if (!sampleCustomer) continue;
-
-      let msg = template.content;
-      // Replace known placeholders
-      msg = msg.replace(/\{\{name\}\}/gi, sampleCustomer.name || 'Customer');
-      msg = msg.replace(/\{\{phone\}\}/gi, sampleCustomer.phone || '');
-      msg = msg.replace(/\{\{email\}\}/gi, sampleCustomer.email || '');
-      msg = msg.replace(/\{\{category\}\}/gi, sampleCustomer.top_category || '');
-      msg = msg.replace(/\{\{product_category\}\}/gi, sampleCustomer.top_category || '');
-
-      if (templateStrategy === 'fixed' && fixedProduct) {
-        msg = msg.replace(/\{\{fixed_product\}\}/gi, fixedProduct);
-        msg = msg.replace(/\{\{offer_product_1\}\}/gi, fixedProduct);
-        msg = msg.replace(/\{\{favorite_item\}\}/gi, fixedProduct);
-      } else {
-        msg = msg.replace(/\{\{offer_product_1\}\}/gi, '[AI: their favorite item]');
-        msg = msg.replace(/\{\{favorite_item\}\}/gi, '[AI: their favorite item]');
-        msg = msg.replace(/\{\{fixed_product\}\}/gi, '[your offer]');
-      }
-
-      // Handle offer placeholders
-      const offerId = segmentOffers[seg.key];
-      const selectedOffer = offers.find(o => o.id === offerId);
-      if (selectedOffer) {
-        msg = msg.replace(/\{\{offer_title\}\}/gi, selectedOffer.title || '');
-        msg = msg.replace(/\{\{offer_discount\}\}/gi, selectedOffer.discount_value || '');
-        msg = msg.replace(/\{\{offer_product\}\}/gi, selectedOffer.product_ids?.join(', ') || 'all items');
-      } else {
-        msg = msg.replace(/\{\{offer_title\}\}/gi, '[offer title]');
-        msg = msg.replace(/\{\{offer_discount\}\}/gi, '[offer discount]');
-        msg = msg.replace(/\{\{offer_product\}\}/gi, '[offer products]');
-      }
-
-      previews.push({ segment: seg.label, color: seg.color, message: msg });
+    if (activeSegments.length === 0) {
+      setHydrationPreviews([]);
+      return;
     }
-    return previews;
-  };
+
+    let cancelled = false;
+    setPreviewLoading(true);
+
+    Promise.all(
+      activeSegments.map(async (seg) => {
+        const tpl = templates.find(t => t.id === segmentTemplates[seg.key]);
+        try {
+          const res = await shopsAPI.previewTemplate(shopId, {
+            template_text: tpl.content,
+            segment: seg.key,
+            offer_strategy: templateStrategy,
+            ai_mode: templateStrategy === 'automated',
+            fixed_product: templateStrategy === 'fixed' ? (fixedProduct || undefined) : undefined,
+            fixed_discount: templateStrategy === 'fixed' ? (fixedDiscount || undefined) : undefined,
+            offer_id:
+              segmentOffers[seg.key] ||
+              (templateStrategy === 'fixed' ? (fixedOfferId || undefined) : undefined),
+            enable_upsell: templateStrategy === 'automated' ? enableUpsell : false,
+          });
+          return {
+            segment: `${seg.label}${res.data?.used_customer?.customer_name ? ` · ${res.data.used_customer.customer_name}` : ''}`,
+            color: seg.color,
+            message: res.data?.hydrated_text ?? tpl.content,
+            warning: res.data?.warning || null,
+            tip: res.data?.tip || null,
+            matchedCount: typeof res.data?.matched_offers_count === 'number' ? res.data.matched_offers_count : null,
+          };
+        } catch {
+          return { segment: seg.label, color: seg.color, message: tpl.content };
+        }
+      })
+    ).then((rows) => {
+      if (!cancelled) {
+        setHydrationPreviews(rows);
+        setPreviewLoading(false);
+      }
+    });
+
+    return () => { cancelled = true; };
+  }, [step, shopId, templates, customers, segmentTemplates, segmentOffers, templateStrategy, fixedProduct, fixedOfferId, fixedDiscount, enableUpsell]);
 
   const handleNext = () => {
     if (step === 1 && !campaignName.trim()) {
       toast.error('Please enter a campaign name');
+      return;
+    }
+    if (step === 2 && templateStrategy === 'fixed' && !fixedProduct.trim() && !fixedOfferId) {
+      toast.error('Select a fixed product/offer or enter a spotlight kit name');
       return;
     }
     setStep(prev => Math.min(prev + 1, 4));
@@ -216,9 +262,12 @@ const CampaignCreatorPage = () => {
         priority: 0,
         segment_templates: segTemplatesObj,
         segment_offers: Object.keys(segOffersObj).length > 0 ? segOffersObj : null,
-        ai_mode: templateStrategy === 'ai',
-        enable_upsell: enableUpsell,
-        fixed_product: templateStrategy === 'fixed' ? fixedProduct : null,
+        offer_strategy: templateStrategy,
+        ai_mode: templateStrategy === 'automated',
+        enable_upsell: templateStrategy === 'automated' ? enableUpsell : false,
+        fixed_product: templateStrategy === 'fixed' ? (fixedProduct.trim() || null) : null,
+        fixed_offer_id: templateStrategy === 'fixed' ? (fixedOfferId || null) : null,
+        fixed_discount: templateStrategy === 'fixed' ? (fixedDiscount.trim() || null) : null,
       });
 
       toast.success('Campaign launched successfully!');
@@ -330,8 +379,8 @@ const CampaignCreatorPage = () => {
             <div className="flex items-center bg-[#121212] p-1.5 rounded-lg mb-6 w-fit border border-[#2E2E2E]">
               <button
                 type="button"
-                onClick={() => setTemplateStrategy('ai')}
-                className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${templateStrategy === 'ai' ? 'bg-[#3ECF8E] text-black shadow-sm' : 'text-muted-foreground hover:text-white'}`}
+                onClick={() => setTemplateStrategy('automated')}
+                className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${templateStrategy === 'automated' ? 'bg-[#3ECF8E] text-black shadow-sm' : 'text-muted-foreground hover:text-white'}`}
               >
                 Automated Offers
               </button>
@@ -340,37 +389,81 @@ const CampaignCreatorPage = () => {
                 onClick={() => setTemplateStrategy('fixed')}
                 className={`px-4 py-2 rounded-md text-sm font-medium transition-colors ${templateStrategy === 'fixed' ? 'bg-[#3B82F6] text-white shadow-sm' : 'text-muted-foreground hover:text-white'}`}
               >
-                Fixed Product
+                Fixed Product / Spotlight
               </button>
             </div>
 
             <div className="bg-[#121212] border border-[#2E2E2E] p-5 rounded-md mb-6">
-              {templateStrategy === 'ai' ? (
+              {templateStrategy === 'automated' ? (
                 <div>
-                  <h4 className="font-medium text-[#3ECF8E] mb-2">Automated Product Matching</h4>
+                  <h4 className="font-medium text-[#3ECF8E] mb-2">Automated Scored Offer &amp; Behavioral Matching</h4>
                   <p className="text-sm text-muted-foreground">
-                    The system will pick each customer's favorite item from their purchase history. Uses <code className="text-[#3ECF8E]">{'{{offer_product_1}}'}</code> and <code className="text-[#3ECF8E]">{'{{favorite_item}}'}</code> placeholders.
+                    Each customer receives personalized behavioral picks (<code className="text-[#3ECF8E]">{'{{favorite_premium_product}}'}</code>, <code className="text-[#3ECF8E]">{'{{complementary_product}}'}</code>) plus top offers ranked by our 3-Stage Scored Engine (<code className="text-[#3ECF8E]">{'{{offer_title}}'}</code>, <code className="text-[#3ECF8E]">{'{{offer_discount}}'}</code>, <code className="text-[#3ECF8E]">{'{{offer_list}}'}</code>). Selecting an offer in the dropdown below pins it to Slot #1 for that segment.
                   </p>
+                  {offers.length === 0 && (
+                    <div className="mt-3 p-3 rounded-md bg-[#F59E0B]/10 border border-[#F59E0B]/30 text-xs text-[#F59E0B]">
+                      No active offers found for this shop yet. Templates using only <code className="font-mono">{'{{offer_list}}'}</code> will use a safe store-pick fallback until you{' '}
+                      <Link to={`/shop/${shopId}/offers`} className="underline font-semibold">add offers</Link>.
+                    </div>
+                  )}
                 </div>
               ) : (
-                <div>
-                  <h4 className="font-medium text-[#3B82F6] mb-2">Fixed Product Campaign</h4>
-                  <p className="text-sm text-muted-foreground mb-3">
-                    Type a specific product or kit for the <code className="text-[#3B82F6]">{'{{fixed_product}}'}</code> placeholder.
-                  </p>
-                  <input
-                    type="text"
-                    value={fixedProduct}
-                    onChange={(e) => setFixedProduct(e.target.value)}
-                    placeholder="e.g., Special Pongal Kit"
-                    className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-2 text-white focus:outline-none focus:border-[#3B82F6]"
-                  />
+                <div className="space-y-4">
+                  <div>
+                    <h4 className="font-medium text-[#3B82F6] mb-1">Fixed Product / Spotlight Offer Campaign</h4>
+                    <p className="text-sm text-muted-foreground">
+                      Bypasses automated offer waterfall matching so every customer receives your exact spotlight product or fixed offer (<code className="text-[#3B82F6]">{'{{fixed_product}}'}</code> / <code className="text-[#3B82F6]">{'{{offer_product}}'}</code>), while greetings (<code className="text-[#3ECF8E]">{'{{customer_name}}'}</code>) remain personal.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-muted-foreground mb-1">Pick Inventory Product or Custom Kit Name</label>
+                      <input
+                        type="text"
+                        list="campaign-fixed-products"
+                        value={fixedProduct}
+                        onChange={(e) => setFixedProduct(e.target.value)}
+                        placeholder="Select a product or type custom kit (e.g., Pongal Kit)"
+                        className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-[#3B82F6]"
+                      />
+                      <datalist id="campaign-fixed-products">
+                        {products.map(p => (
+                          <option key={p.product_id} value={p.product_name || p.name || p.product_id} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-muted-foreground mb-1">Or Pin a Spotlight Store Offer (Optional)</label>
+                      <select
+                        value={fixedOfferId}
+                        onChange={(e) => setFixedOfferId(e.target.value)}
+                        className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-[#3B82F6]"
+                      >
+                        <option value="">— Use custom spotlight product &amp; discount —</option>
+                        {offers.map(o => (
+                          <option key={o.id} value={o.id}>{o.title} ({o.discount_value}{o.discount_type === 'percentage' ? '%' : ''})</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {!fixedOfferId && (
+                    <div>
+                      <label className="block text-xs text-muted-foreground mb-1">Custom Promo / Discount Label (Optional — fills {'{{offer_discount}}'})</label>
+                      <input
+                        type="text"
+                        value={fixedDiscount}
+                        onChange={(e) => setFixedDiscount(e.target.value)}
+                        placeholder="e.g., 20% OFF or Special Festive Price"
+                        className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
             <div className="space-y-3">
-              <h4 className="font-medium">Map Templates & Offers to Segments</h4>
+              <h4 className="font-medium">Map Templates &amp; Offers to Segments</h4>
               {templates.length === 0 ? (
                 <div className="bg-[#121212] border border-[#2E2E2E] p-4 rounded-md text-sm text-muted-foreground text-center">
                   No templates found.{' '}
@@ -391,8 +484,11 @@ const CampaignCreatorPage = () => {
                           className="flex-1 bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-1.5 text-sm text-white focus:outline-none focus:border-[#3ECF8E]"
                         >
                           <option value="">— Skip this segment —</option>
-                          {templates.filter(t => t.segment === segment || t.segment === 'all' || !t.segment).map((t) => (
-                            <option key={t.id} value={t.id}>{t.name} ({t.segment || 'all'})</option>
+                          {templates.filter(t => {
+                            const segs = Array.isArray(t.segments) && t.segments.length > 0 ? t.segments : [t.segment || 'all'];
+                            return segs.includes(segment) || segs.includes('all') || t.segment === segment || t.segment === 'all' || !t.segment;
+                          }).map((t) => (
+                            <option key={t.id} value={t.id}>{t.name} ({Array.isArray(t.segments) && t.segments.length > 1 ? t.segments.join(', ') : (t.segment || 'all')})</option>
                           ))}
                         </select>
                         <button
@@ -414,9 +510,9 @@ const CampaignCreatorPage = () => {
                           className="flex-1 bg-[#1C1C1C] border border-[#2E2E2E] rounded-md px-3 py-1.5 text-sm text-muted-foreground focus:outline-none focus:border-[#F59E0B]"
                           disabled={!segmentTemplates[segment]} // Only enable if a template is selected
                         >
-                          <option value="">— Auto-match offer or none —</option>
+                          <option value="">{templateStrategy === 'automated' ? '— Auto-match scored offer (recommended) —' : '— Use campaign fixed product/offer —'}</option>
                           {offers.map((o) => (
-                            <option key={o.id} value={o.id}>{o.title} ({o.discount_value})</option>
+                            <option key={o.id} value={o.id}>{o.title} ({o.discount_value}{o.discount_type === 'percentage' ? '%' : ''})</option>
                           ))}
                         </select>
                       </div>
@@ -426,32 +522,33 @@ const CampaignCreatorPage = () => {
               )}
             </div>
 
-            {/* ── Upsell Toggle ── */}
-            <div className="border-t border-[#2E2E2E] pt-5 mt-2">
-              <div className="flex items-start gap-4 bg-[#121212] border border-[#2E2E2E] rounded-lg p-4">
-                <div className="flex-1">
-                  <div className="flex items-center gap-2 mb-1">
-                    <TrendingUp className="w-4 h-4 text-[#F59E0B]" />
-                    <h4 className="font-medium text-white text-sm">Include Upsell Offers</h4>
+            {/* ── Upsell Toggle (Automated strategy only) ── */}
+            {templateStrategy === 'automated' && (
+              <div className="border-t border-[#2E2E2E] pt-5 mt-2">
+                <div className="flex items-start gap-4 bg-[#121212] border border-[#2E2E2E] rounded-lg p-4">
+                  <div className="flex-1">
+                    <div className="flex items-center gap-2 mb-1">
+                      <TrendingUp className="w-4 h-4 text-[#F59E0B]" />
+                      <h4 className="font-medium text-white text-sm">Include Smart 2-Track Upsell Offers</h4>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Promotes borderline regulars toward next-tier offers (Track A) and unlocks premium/luxury catalog trade-ups &amp; VIP cross-sells (Track B). Churning At-Risk customers remain focused on win-back offers.
+                    </p>
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    Customers will also receive offers from the next tier up to encourage segment promotion
-                    (e.g., Loyal customers receive VIP-tier offers to incentivize upgrades).
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setEnableUpsell(prev => !prev)}
+                    className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                      enableUpsell ? 'bg-[#F59E0B]' : 'bg-[#2E2E2E]'
+                    }`}
+                  >
+                    <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      enableUpsell ? 'translate-x-5' : 'translate-x-0'
+                    }`} />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setEnableUpsell(prev => !prev)}
-                  className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
-                    enableUpsell ? 'bg-[#F59E0B]' : 'bg-[#2E2E2E]'
-                  }`}
-                >
-                  <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                    enableUpsell ? 'translate-x-5' : 'translate-x-0'
-                  }`} />
-                </button>
               </div>
-            </div>
+            )}
 
             <div className="flex justify-between items-center pt-6 border-t border-[#2E2E2E] mt-6">
               <button onClick={() => setStep(1)} className="px-4 py-2 text-muted-foreground hover:text-white transition-colors">Back</button>
@@ -473,28 +570,38 @@ const CampaignCreatorPage = () => {
           </div>
 
           <div className="bg-[#121212] border border-[#2E2E2E] rounded-md p-4 mb-6">
-            <h4 className="font-semibold text-white mb-2">Available Variables</h4>
+            <h4 className="font-semibold text-white mb-2">Exact Live Engine Preview ({templateStrategy === 'automated' ? 'Automated Offers' : 'Fixed Spotlight'})</h4>
             <div className="flex flex-wrap gap-2 text-xs font-mono text-[#3ECF8E]">
-              {['{{name}}', '{{category}}', '{{offer_product_1}}', '{{fixed_product}}', '{{offer_title}}', '{{offer_discount}}', '{{offer_product}}'].map((v) => (
+              {['{{customer_name}}', '{{favorite_category}}', '{{favorite_premium_product}}', '{{complementary_product}}', '{{offer_title}}', '{{offer_discount}}', '{{offer_product}}', '{{offer_list}}', '{{fixed_product}}'].map((v) => (
                 <span key={v} className="px-2 py-1 bg-[#3ECF8E]/10 rounded-md border border-[#3ECF8E]/20">{v}</span>
               ))}
             </div>
             <p className="text-xs text-muted-foreground mt-3">
-              * The offer placeholders will be populated if you select an Offer for the segment in the next step.
+              Rendered by the backend hydration engine using real customer insights, human product names, and your selected offer strategy.
             </p>
           </div>
           
           <p className="text-sm text-muted-foreground mb-6">
-            Below is how your messages will look for a sample customer from each segment. Placeholders are hydrated with real data.
+            Below is the exact WhatsApp message a sample customer from each mapped segment will receive upon launch.
           </p>
 
           {/* WhatsApp preview background */}
           <div className="bg-[#0B141A] rounded-xl p-6 border border-[#2E2E2E]" style={{
             backgroundImage: 'url("data:image/svg+xml,%3Csvg width=\'200\' height=\'200\' xmlns=\'http://www.w3.org/2000/svg\'%3E%3Cdefs%3E%3Cpattern id=\'a\' patternUnits=\'userSpaceOnUse\' width=\'40\' height=\'40\'%3E%3Cpath d=\'M0 38.59l2.83-2.83 1.41 1.41L1.41 40H0v-1.41zm0-2.83V34.34l6.36-6.36 1.41 1.41L1.41 36.76 0 35.35zM40 2.83V0h-1.41l-2.83 2.83 1.41 1.41L40 1.41v1.41zM40 0v.59L38.59 2l-1.41-1.41L40 0z\' fill=\'%231a2c38\' fill-opacity=\'0.3\'/%3E%3C/pattern%3E%3C/defs%3E%3Crect width=\'200\' height=\'200\' fill=\'url(%23a)\'/%3E%3C/svg%3E")',
           }}>
-            {getHydrationPreviews().length > 0 ? (
-              getHydrationPreviews().map((p, i) => (
-                <WhatsAppBubble key={i} message={p.message} segment={p.segment} color={p.color} />
+            {previewLoading ? (
+              <p className="text-center text-muted-foreground py-8 text-sm animate-pulse">Hydrating live previews from server…</p>
+            ) : hydrationPreviews.length > 0 ? (
+              hydrationPreviews.map((p, i) => (
+                <WhatsAppBubble
+                  key={i}
+                  message={p.message}
+                  segment={p.segment}
+                  color={p.color}
+                  warning={p.warning}
+                  tip={p.tip}
+                  matchedCount={p.matchedCount}
+                />
               ))
             ) : (
               <p className="text-center text-muted-foreground py-8 text-sm">

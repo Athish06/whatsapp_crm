@@ -87,7 +87,6 @@ async def get_period_summary(
 ):
     """Period-wise summary."""
     user_id = current_user.get("user_id") or current_user.get("id")
-    # Verify shop ownership? Not strictly enforced here, assuming get_campaign_overview handles user_id
     service = MonitoringService(db)
-    summary = await service.get_period_summary(shop_id, period_tag)
+    summary = await service.get_period_summary(shop_id, period_tag, user_id=user_id)
     return summary

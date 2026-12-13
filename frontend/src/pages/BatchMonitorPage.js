@@ -20,6 +20,7 @@ const SEG = {
 
 const STATUS_COLORS = {
   pending:     { bg: 'bg-yellow-500/10', text: 'text-yellow-400', border: 'border-yellow-500/30', dot: '#F59E0B' },
+  scheduled:   { bg: 'bg-purple-500/10', text: 'text-purple-400', border: 'border-purple-500/30', dot: '#8B5CF6' },
   sending:     { bg: 'bg-blue-500/10',   text: 'text-blue-400',   border: 'border-blue-500/30',   dot: '#3B82F6' },
   in_progress: { bg: 'bg-blue-500/10',   text: 'text-blue-400',   border: 'border-blue-500/30',   dot: '#3B82F6' },
   completed:   { bg: 'bg-green-500/10',  text: 'text-green-400',  border: 'border-green-500/30',  dot: '#3ECF8E' },
@@ -141,12 +142,15 @@ const DLQDesk = ({ campaignId, onRefresh }) => {
                       </div>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-red-400">
-                      {item.retry_count || 0}/3
+                      {(item.attempt_count ?? item.retry_count) || 0}/3
                     </td>
                     <td className="px-4 py-3 text-xs text-muted-foreground max-w-[200px] truncate">
                       <button onClick={() => toggleExpand(item.id)} className="flex items-center gap-1 hover:text-white transition-colors">
                         {isExpanded ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                        {lastError ? lastError.error?.substring(0, 40) + '…' : 'No error logged'}
+                        {(() => {
+                          const summary = lastError ? (lastError.message || lastError.error || lastError.code) : item.failure_reason;
+                          return summary ? `${String(summary).substring(0, 40)}…` : 'No error logged';
+                        })()}
                       </button>
                     </td>
                     <td className="px-4 py-3 text-right">
@@ -174,10 +178,10 @@ const DLQDesk = ({ campaignId, onRefresh }) => {
                           <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">Error History</p>
                           {errorLog.map((e, i) => (
                             <div key={i} className="flex items-start gap-2 text-xs">
-                              <span className="text-red-500 font-mono flex-shrink-0">#{e.attempt}</span>
-                              <span className="text-muted-foreground">{e.error}</span>
+                              <span className="text-red-500 font-mono flex-shrink-0">#{e.attempt_count ?? e.attempt ?? i + 1}</span>
+                              <span className="text-muted-foreground">{e.message || e.error || e.code}</span>
                               <span className="text-muted-foreground/50 ml-auto flex-shrink-0">
-                                {new Date(e.timestamp).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                                {e.timestamp ? new Date(e.timestamp).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : ''}
                               </span>
                             </div>
                           ))}
@@ -283,9 +287,44 @@ const BatchDrillDown = ({ shopId, campaignId }) => {
                       </tr>
                       {isExpanded && (
                         <tr>
-                          <td colSpan="3" className="p-3 bg-black/40 border-b border-[#2E2E2E]">
-                            <div className="bg-[#121212] p-3 rounded-md border border-[#2E2E2E] text-xs font-mono whitespace-pre-wrap text-white">
-                              {msg.message_content || <span className="text-muted-foreground italic">No message content available</span>}
+                          <td colSpan="3" className="p-4 bg-[#0B141A]/70 border-b border-[#2E2E2E]">
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                                <span className="uppercase tracking-wider font-semibold text-[#3ECF8E]">WhatsApp Message Preview</span>
+                                <div className="flex items-center gap-2">
+                                  {msg.customer_segment && (
+                                    <span className="px-2 py-0.5 rounded bg-[#1C1C1C] border border-[#2E2E2E] text-white capitalize">
+                                      {msg.customer_segment.replace('_', ' ')}
+                                    </span>
+                                  )}
+                                  {msg.content_reconstructed && (
+                                    <span className="px-2 py-0.5 rounded bg-[#F59E0B]/15 border border-[#F59E0B]/30 text-[#F59E0B]">
+                                      Reconstructed preview
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="relative bg-[#005C4B] text-white text-sm px-4 py-3 rounded-xl rounded-tl-sm max-w-2xl shadow-md whitespace-pre-wrap leading-relaxed">
+                                {msg.message_content ? (
+                                  msg.message_content.split('\n').map((line, lineIdx) => (
+                                    <React.Fragment key={lineIdx}>
+                                      {line.split(/(\*[^*]+\*)/g).map((part, partIdx) =>
+                                        part.startsWith('*') && part.endsWith('*')
+                                          ? <strong key={partIdx}>{part.slice(1, -1)}</strong>
+                                          : part
+                                      )}
+                                      {lineIdx < msg.message_content.split('\n').length - 1 && <br />}
+                                    </React.Fragment>
+                                  ))
+                                ) : (
+                                  <span className="text-white/70 italic">No message content recorded</span>
+                                )}
+                              </div>
+                              {msg.failure_reason && (
+                                <p className="text-xs text-[#EF4444]">
+                                  Failure reason: {msg.failure_reason}
+                                </p>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -408,11 +447,12 @@ const CampaignCard = ({ campaign, onRefresh }) => {
   const intervalRef = useRef(null);
 
   const campaignId = campaign._id;
-  const isActive = ['pending', 'sending', 'in_progress'].includes(campaign.status);
-  const isPaused = campaign.status === 'paused';
-  const isDone   = ['completed', 'failed', 'stopped', 'cancelled'].includes(campaign.status);
+  const currentStatus = stats?.status || campaign.status;
+  const isActive = ['pending', 'scheduled', 'sending', 'in_progress'].includes(currentStatus);
+  const isPaused = currentStatus === 'paused';
+  const isDone   = ['completed', 'failed', 'stopped', 'cancelled'].includes(currentStatus);
 
-  // Poll live stats every 3s for active/paused campaigns
+  // Poll live stats every 3s while campaign is active; automatically stops once completed/paused
   const pollStats = useCallback(async () => {
     try {
       const res = await batchesAPI.getLiveStats(campaignId);
@@ -422,15 +462,25 @@ const CampaignCard = ({ campaign, onRefresh }) => {
 
   useEffect(() => {
     pollStats();
-  }, [pollStats]);
+    if (!isActive) return undefined;
+    intervalRef.current = setInterval(pollStats, 3000);
+    return () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+    };
+  }, [pollStats, isActive]);
 
   const s = stats || {};
   const total     = s.total_targeted || campaign.total_customers || 1;
   const delivered = s.delivered ?? campaign.live_sent ?? campaign.messages_sent ?? 0;
   const pending   = s.pending ?? campaign.live_pending ?? 0;
-  const retryWait = s.retry_wait ?? 0;
+  const retryWait = s.retry_wait ?? campaign.live_retry_wait ?? 0;
   const failedFinal = s.failed_final ?? campaign.live_failed ?? campaign.messages_failed ?? 0;
   const pct = s.progress_pct ?? Math.round((delivered / total) * 100);
+  const cooldownUntil = s.cooldown_until || campaign.cooldown_until;
+  const isInCooldown = cooldownUntil && new Date(cooldownUntil) > new Date();
 
   const status = s.status || campaign.status || 'pending';
   const sc = STATUS_COLORS[status] || STATUS_COLORS.pending;
@@ -444,8 +494,11 @@ const CampaignCard = ({ campaign, onRefresh }) => {
       toast.success(`Campaign ${action}`);
       onRefresh();
       pollStats();
-    } catch { toast.error(`Failed to ${action}`); }
-    finally { setActionLoading(''); }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || `Failed to ${action}`);
+      onRefresh();
+      pollStats();
+    } finally { setActionLoading(''); }
   };
 
   const handlePause  = () => doAction('paused',    () => batchesAPI.pauseCampaign(campaignId));
@@ -505,6 +558,12 @@ const CampaignCard = ({ campaign, onRefresh }) => {
           <span className={`text-xs font-medium px-2.5 py-1 rounded-full border ${sc.bg} ${sc.text} ${sc.border}`}>
             {status.replace('_', ' ')}
           </span>
+          {isInCooldown && (
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border bg-orange-500/10 text-orange-400 border-orange-500/30"
+              title={s.cooldown_reason || campaign.cooldown_reason || 'Cooldown'}>
+              cooldown until {new Date(cooldownUntil).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+            </span>
+          )}
         </div>
       </div>
 
@@ -653,6 +712,7 @@ const BatchMonitorPage = () => {
   const [filter,       setFilter]       = useState('all');
   const [lastRefresh,  setLastRefresh]  = useState(null);
   const [spinning,     setSpinning]     = useState(false);
+  const [workerHealth, setWorkerHealth] = useState(null);
 
   // Load shops once
   useEffect(() => {
@@ -670,12 +730,14 @@ const BatchMonitorPage = () => {
 
   const load = useCallback(async () => {
     try {
-      const [cRes, bRes] = await Promise.all([
+      const [cRes, bRes, wRes] = await Promise.all([
         batchesAPI.campaignsList(),
         batchesAPI.list(),
+        batchesAPI.getWorkerHealth().catch(() => ({ data: null })),
       ]);
       setCampaigns(cRes.data.campaigns || []);
       setBatches(bRes.data.batches || []);
+      if (wRes?.data) setWorkerHealth(wRes.data);
       setLastRefresh(new Date());
     } catch (err) { console.error('Monitor load error:', err); }
     finally { setLoading(false); }
@@ -702,7 +764,7 @@ const BatchMonitorPage = () => {
     : batches;
 
   const filtered = shopCampaigns.filter(c => {
-    if (filter === 'active')    return ['pending','sending','in_progress','paused'].includes(c.status);
+    if (filter === 'active')    return ['pending','scheduled','sending','in_progress','paused'].includes(c.status);
     if (filter === 'completed') return ['completed','failed','stopped','cancelled'].includes(c.status);
     return true;
   });
@@ -736,7 +798,7 @@ const BatchMonitorPage = () => {
                 if (val) setSearchParams({ shopId: val });
                 else setSearchParams({});
               }}
-              className="bg-transparent text-white text-sm font-medium outline-none min-w-[120px]">
+              className="bg-[#1C1C1C] text-white text-sm font-medium outline-none min-w-[140px] cursor-pointer">
               <option value="">All Shops</option>
               {shops.map(s => <option key={s.id} value={s.id}>{s.shop_name}</option>)}
             </select>
@@ -750,6 +812,18 @@ const BatchMonitorPage = () => {
           </button>
         </div>
       </div>
+
+      {/* Worker Heartbeat Alert */}
+      {workerHealth && !workerHealth.healthy && workerHealth.status !== 'outside_working_hours' && (
+        <div className="bg-red-500/10 border border-red-500/30 rounded-xl px-4 py-3 flex items-center gap-3 text-sm text-red-300">
+          <AlertTriangle className="w-4 h-4 text-red-400 flex-shrink-0" />
+          <span>
+            Scheduler worker is <strong>{workerHealth.status}</strong>
+            {workerHealth.stale_seconds != null ? ` (last tick ${workerHealth.stale_seconds}s ago)` : ''}.
+            Messages may pause until the backend worker heartbeat resumes.
+          </span>
+        </div>
+      )}
 
       {/* Period Summary (Only visible when a specific shop is selected) */}
       {selectedShop && <PeriodSummaryWidget shopId={selectedShop} />}

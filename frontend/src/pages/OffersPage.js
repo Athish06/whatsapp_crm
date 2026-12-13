@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { Tag, PlusCircle, Trash2, Edit, Save, X, ArrowLeft, CheckCircle, Upload, FileSpreadsheet, AlertCircle, Layers, Grid3X3 } from 'lucide-react';
+import { Tag, PlusCircle, Trash2, Edit, Save, X, ArrowLeft, CheckCircle, Upload, FileSpreadsheet, AlertCircle, Layers, Grid3X3, Sparkles, Calendar, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import api, { offersAPI } from '../lib/api';
 
@@ -12,6 +12,12 @@ const OffersPage = () => {
 
   const [isEditing, setIsEditing] = useState(false);
   const [currentOffer, setCurrentOffer] = useState(null);
+
+  // Match Preview Drawer state
+  const [showMatchModal, setShowMatchModal] = useState(false);
+  const [matchLoading, setMatchLoading] = useState(false);
+  const [matchEnableUpsell, setMatchEnableUpsell] = useState(false);
+  const [matchPreviewData, setMatchPreviewData] = useState(null);
 
   // CSV Upload state
   const [showCSVModal, setShowCSVModal] = useState(false);
@@ -30,6 +36,7 @@ const OffersPage = () => {
 
   useEffect(() => {
     fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shopId]);
 
   const fetchData = async () => {
@@ -48,9 +55,23 @@ const OffersPage = () => {
     }
   };
 
+  const productCategories = Array.from(new Set(products.map(p => p.category).filter(Boolean))).sort();
+
   // Build product name lookup
   const productNameMap = {};
   products.forEach(p => { productNameMap[p.product_id] = p.product_name || p.name || p.product_id; });
+
+  const runMatchPreview = async (upsellFlag = matchEnableUpsell) => {
+    setMatchLoading(true);
+    try {
+      const res = await offersAPI.matchPreview(shopId, upsellFlag);
+      setMatchPreviewData(res.data);
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to run offer match preview');
+    } finally {
+      setMatchLoading(false);
+    }
+  };
 
   const handleCreateNew = () => {
     setCurrentOffer({
@@ -62,13 +83,20 @@ const OffersPage = () => {
       category: '',
       discount_type: 'percentage',
       offer_mode: 'individual',
+      valid_from: '',
+      valid_until: '',
       is_active: true
     });
     setIsEditing(true);
   };
 
   const handleEdit = (offer) => {
-    setCurrentOffer(offer);
+    setCurrentOffer({
+      ...offer,
+      category: offer.category || '',
+      valid_from: offer.valid_from ? String(offer.valid_from).slice(0, 10) : '',
+      valid_until: offer.valid_until ? String(offer.valid_until).slice(0, 10) : '',
+    });
     setIsEditing(true);
   };
 
@@ -83,17 +111,31 @@ const OffersPage = () => {
     }
   };
 
+  const handleReactivate = async (offerId) => {
+    try {
+      await offersAPI.update(shopId, offerId, { is_active: true });
+      toast.success('Offer reactivated');
+      fetchData();
+    } catch (err) {
+      toast.error('Failed to reactivate offer');
+    }
+  };
+
   const handleSave = async () => {
-    if (!currentOffer.title || !currentOffer.discount_value) {
+    const isBogo = (currentOffer.discount_type || 'percentage') === 'bogo';
+    if (!currentOffer.title || (!isBogo && currentOffer.discount_value === '' && currentOffer.discount_value !== 0)) {
       toast.error('Please fill required fields (Title, Discount)');
       return;
     }
     try {
       const payload = {
         ...currentOffer,
-        discount_value: parseFloat(currentOffer.discount_value) || 0,
+        discount_value: isBogo ? (parseFloat(currentOffer.discount_value) || 1) : (parseFloat(currentOffer.discount_value) || 0),
         discount_type: currentOffer.discount_type || 'percentage',
         offer_mode: currentOffer.offer_mode || 'individual',
+        category: currentOffer.category?.trim() || null,
+        valid_from: currentOffer.valid_from ? currentOffer.valid_from : null,
+        valid_until: currentOffer.valid_until ? currentOffer.valid_until : null,
         product_ids: currentOffer.product_ids || [],
         target_segments: currentOffer.target_segments || [],
       };
@@ -108,7 +150,7 @@ const OffersPage = () => {
       setIsEditing(false);
       fetchData();
     } catch (err) {
-      toast.error('Failed to save offer');
+      toast.error(err.response?.data?.detail || 'Failed to save offer');
     }
   };
 
@@ -173,6 +215,13 @@ const OffersPage = () => {
         {!isEditing && (
           <div className="flex items-center gap-3">
             <button
+              onClick={() => { setShowMatchModal(true); runMatchPreview(matchEnableUpsell); }}
+              className="flex items-center gap-2 px-4 py-3 bg-[#1C1C1C] border border-[#2E2E2E] text-[#F59E0B] font-semibold rounded-lg hover:border-[#F59E0B]/60 transition-colors"
+            >
+              <Sparkles className="w-5 h-5" />
+              Test Match Preview
+            </button>
+            <button
               onClick={() => { setShowCSVModal(true); setCsvFile(null); setCsvError(''); }}
               className="flex items-center gap-2 px-5 py-3 bg-[#1C1C1C] border border-[#2E2E2E] text-white font-semibold rounded-lg hover:border-[#3ECF8E] transition-colors"
             >
@@ -189,6 +238,132 @@ const OffersPage = () => {
           </div>
         )}
       </div>
+
+      {/* ── Match Preview Modal ── */}
+      {showMatchModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-[#1C1C1C] border border-[#2E2E2E] rounded-xl p-6 max-w-2xl w-full max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-5 h-5 text-[#F59E0B]" />
+                <h2 className="text-xl font-bold">3-Stage Scored Offer Match Preview</h2>
+              </div>
+              <button onClick={() => setShowMatchModal(false)} className="text-muted-foreground hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between bg-[#121212] border border-[#2E2E2E] rounded-lg px-4 py-3 mb-4">
+              <div>
+                <p className="text-sm font-medium text-white">Simulate 2-Track Upsell</p>
+                <p className="text-xs text-muted-foreground">Includes Track A borderline tier upgrades &amp; Track B premium/VIP trade-ups</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !matchEnableUpsell;
+                  setMatchEnableUpsell(next);
+                  runMatchPreview(next);
+                }}
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                  matchEnableUpsell ? 'bg-[#F59E0B]' : 'bg-[#2E2E2E]'
+                }`}
+              >
+                <span className={`inline-block h-5 w-5 transform rounded-full bg-white transition ${matchEnableUpsell ? 'translate-x-5' : 'translate-x-0'}`} />
+              </button>
+            </div>
+
+            {matchLoading ? (
+              <div className="py-12 text-center text-muted-foreground animate-pulse">Running matching engine…</div>
+            ) : matchPreviewData ? (
+              <div className="overflow-y-auto space-y-4 pr-1 flex-1">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="bg-[#121212] border border-[#2E2E2E] rounded-lg p-3 text-center">
+                    <p className="text-xs text-muted-foreground">Total Customers</p>
+                    <p className="text-xl font-bold text-white">{matchPreviewData.total_customers}</p>
+                  </div>
+                  <div className="bg-[#121212] border border-[#3ECF8E]/30 rounded-lg p-3 text-center">
+                    <p className="text-xs text-muted-foreground">Matched</p>
+                    <p className="text-xl font-bold text-[#3ECF8E]">{matchPreviewData.matched_customers}</p>
+                  </div>
+                  <div className="bg-[#121212] border border-[#8B5CF6]/30 rounded-lg p-3 text-center">
+                    <p className="text-xs text-muted-foreground">Multi-Offer (2–5)</p>
+                    <p className="text-xl font-bold text-[#8B5CF6]">{matchPreviewData.multi_offer_customers ?? 0}</p>
+                  </div>
+                  <div className="bg-[#121212] border border-[#F59E0B]/30 rounded-lg p-3 text-center">
+                    <p className="text-xs text-muted-foreground">Avg Offers / Cust</p>
+                    <p className="text-xl font-bold text-[#F59E0B]">{matchPreviewData.avg_offers_per_customer ?? 0}</p>
+                  </div>
+                </div>
+
+                {matchPreviewData.unmatched_customers > 0 && (
+                  <p className="text-xs text-yellow-400 bg-yellow-500/10 border border-yellow-500/20 rounded-lg px-3 py-2">
+                    ⚠ {matchPreviewData.unmatched_customers} customer(s) received 0 offers — consider adding a store-wide or top-category offer.
+                  </p>
+                )}
+
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">Matches By Offer</p>
+                  <div className="space-y-2">
+                    {(matchPreviewData.offer_matches || []).length === 0 ? (
+                      <p className="text-sm text-muted-foreground text-center py-6">No active valid offers matched customers.</p>
+                    ) : (
+                      matchPreviewData.offer_matches.map((m) => (
+                        <div key={m.offer_id} className="bg-[#121212] border border-[#2E2E2E] rounded-lg p-3 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{m.offer_title}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {m.discount_type === 'bogo' ? 'BOGO' : `${m.discount_value} ${m.discount_type === 'percentage' ? '%' : '₹'}`} · {m.offer_mode}
+                              {m.target_segments?.length > 0 ? ` · Segments: ${m.target_segments.join(', ')}` : ' · Open to All'}
+                            </p>
+                          </div>
+                          <span className="px-3 py-1 rounded-full text-xs font-bold bg-[#3ECF8E]/15 text-[#3ECF8E] border border-[#3ECF8E]/30 flex-shrink-0">
+                            {m.matched_count} customers
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {matchPreviewData.sample_customers?.length > 0 && (
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">
+                      Sample Customer Breakdown (Use {'{{offer_list}}'} in Templates to send all matched offers)
+                    </p>
+                    <div className="space-y-2">
+                      {matchPreviewData.sample_customers.map((c) => (
+                        <div key={c.customer_id} className="bg-[#121212] border border-[#2E2E2E] rounded-lg p-3 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-white">
+                              {c.customer_name} <span className="text-xs text-muted-foreground capitalize">({c.segment?.replace('_', ' ')})</span>
+                            </span>
+                            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#3ECF8E]/10 text-[#3ECF8E]">
+                              {c.matched_count} offer{c.matched_count === 1 ? '' : 's'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            Fav Category: <span className="text-white">{c.favorite_category || '—'}</span>
+                            {' · '}Premium: <span className="text-white">{c.favorite_premium_product || '—'}</span>
+                            {' · '}Bulk: <span className="text-white">{c.favorite_bulk_product || '—'}</span>
+                          </p>
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {(c.matched_offers || []).map((mo, idx) => (
+                              <span key={mo.id || idx} className="text-[11px] px-2 py-0.5 rounded bg-[#1C1C1C] border border-[#2E2E2E] text-gray-200">
+                                #{idx + 1} {mo.title} <span className="text-[#F59E0B]">({(mo.match_reasons || []).join(', ')})</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
 
       {/* ── CSV Upload Modal ── */}
       {showCSVModal && (
@@ -332,6 +507,48 @@ const OffersPage = () => {
               />
             </div>
 
+            {/* ── Category & Validity Window ── */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-[#2E2E2E] pt-6">
+              <div>
+                <label className="block text-sm font-medium mb-2 text-muted-foreground">Category Scope (Optional)</label>
+                <input
+                  type="text"
+                  list="shop-offer-categories"
+                  value={currentOffer.category || ''}
+                  onChange={(e) => setCurrentOffer({ ...currentOffer, category: e.target.value })}
+                  placeholder="e.g. Electronics or leave empty"
+                  className="w-full px-4 py-2 bg-[#121212] border border-[#2E2E2E] rounded-lg focus:outline-none focus:border-[#3ECF8E]"
+                />
+                <datalist id="shop-offer-categories">
+                  {productCategories.map(cat => (
+                    <option key={cat} value={cat} />
+                  ))}
+                </datalist>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-2 text-muted-foreground">
+                  <Calendar className="w-3.5 h-3.5 inline mr-1" />Valid From (Optional)
+                </label>
+                <input
+                  type="date"
+                  value={currentOffer.valid_from || ''}
+                  onChange={(e) => setCurrentOffer({ ...currentOffer, valid_from: e.target.value })}
+                  className="w-full px-4 py-2 bg-[#121212] border border-[#2E2E2E] rounded-lg focus:outline-none focus:border-[#3ECF8E]"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-2 text-muted-foreground">
+                  <Calendar className="w-3.5 h-3.5 inline mr-1" />Valid Until (Optional)
+                </label>
+                <input
+                  type="date"
+                  value={currentOffer.valid_until || ''}
+                  onChange={(e) => setCurrentOffer({ ...currentOffer, valid_until: e.target.value })}
+                  className="w-full px-4 py-2 bg-[#121212] border border-[#2E2E2E] rounded-lg focus:outline-none focus:border-[#3ECF8E]"
+                />
+              </div>
+            </div>
+
             {/* ── Offer Mode (Combined / Individual) ── */}
             <div className="border-t border-[#2E2E2E] pt-6">
               <label className="block text-sm font-medium mb-4 text-white">Offer Mode</label>
@@ -448,12 +665,18 @@ const OffersPage = () => {
                   </span>
                 </div>
                 <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                  <button onClick={() => handleEdit(offer)} className="p-2 text-muted-foreground hover:text-white bg-[#121212] rounded-md">
+                  <button onClick={() => handleEdit(offer)} className="p-2 text-muted-foreground hover:text-white bg-[#121212] rounded-md" title="Edit">
                     <Edit className="w-4 h-4" />
                   </button>
-                  <button onClick={() => handleDelete(offer.id)} className="p-2 text-red-400 hover:text-red-300 bg-[#121212] rounded-md">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {offer.is_active ? (
+                    <button onClick={() => handleDelete(offer.id)} className="p-2 text-red-400 hover:text-red-300 bg-[#121212] rounded-md" title="Deactivate">
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  ) : (
+                    <button onClick={() => handleReactivate(offer.id)} className="p-2 text-[#3ECF8E] hover:text-white bg-[#121212] rounded-md" title="Reactivate">
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               </div>
               <h3 className="text-xl font-bold mb-1 text-white">{offer.title}</h3>
@@ -499,9 +722,23 @@ const OffersPage = () => {
                 )}
               </div>
               
-              {!offer.is_active && (
-                <div className="mt-4 inline-block px-3 py-1 bg-red-500/10 text-red-400 text-xs rounded-full border border-red-500/20">
-                  Inactive
+              {(!offer.is_active || offer.category || offer.valid_from || offer.valid_until) && (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {offer.category && (
+                    <span className="px-2.5 py-0.5 bg-[#3B82F6]/10 text-[#3B82F6] text-xs rounded-full border border-[#3B82F6]/20">
+                      {offer.category}
+                    </span>
+                  )}
+                  {(offer.valid_from || offer.valid_until) && (
+                    <span className="px-2.5 py-0.5 bg-[#121212] text-gray-300 text-xs rounded-full border border-[#2E2E2E]">
+                      {offer.valid_from ? String(offer.valid_from).slice(0, 10) : 'Now'} → {offer.valid_until ? String(offer.valid_until).slice(0, 10) : '∞'}
+                    </span>
+                  )}
+                  {!offer.is_active && (
+                    <span className="px-3 py-0.5 bg-red-500/10 text-red-400 text-xs rounded-full border border-red-500/20">
+                      Inactive
+                    </span>
+                  )}
                 </div>
               )}
             </div>

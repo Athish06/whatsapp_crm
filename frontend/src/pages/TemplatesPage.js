@@ -1,43 +1,46 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { templatesAPI } from '../lib/api';
-import { Plus, Trash2, FileText, X, Crown, AlertTriangle, Package, Zap, User, Users, Copy, Edit2, Eye, ChevronDown, ChevronUp, Sparkles, ArrowLeft, ShoppingBag, Star } from 'lucide-react';
+import { Plus, Trash2, FileText, X, Crown, AlertTriangle, User, Users, Copy, Edit2, Eye, ChevronDown, ChevronUp, Sparkles, ArrowLeft, ShoppingBag, Star } from 'lucide-react';
 import { toast } from 'sonner';
 
-/* ── 11 Smart Variables ── */
+/* ── Smart Variables (Synced with backend hydrate_template) ── */
 const SMART_VARS = [
-  { key: 'customer_name', label: 'Customer Name', example: 'Rahul Menon', color: '#3ECF8E', desc: "Customer's full name" },
-  { key: 'segment', label: 'Segment', example: 'VIP', color: '#F59E0B', desc: 'RFM segment (VIP, At-Risk…)' },
-  { key: 'favorite_category', label: 'Favorite Category', example: 'Cosmetics', color: '#8B5CF6', desc: 'Top category by weighted affinity' },
-  { key: 'favorite_premium_product', label: 'Favorite Premium Product', example: "L'Oréal Serum", color: '#EC4899', desc: 'Top premium product in fav category' },
-  { key: 'favorite_bulk_product', label: 'Favorite Bulk Product', example: 'Rice 5kg', color: '#3B82F6', desc: 'Top bulk product by quantity' },
-  { key: 'second_favorite_premium_product', label: '2nd Premium Product', example: 'Maybelline Lipstick', color: '#06B6D4', desc: 'Second highest premium product' },
-  { key: 'recently_bought_product', label: 'Recently Bought', example: 'Dove Soap', color: '#10B981', desc: 'Most recent product bought' },
-  { key: 'complementary_product', label: 'Complementary Product', example: 'Shampoo', color: '#F97316', desc: 'Frequently bought alongside top product' },
-  { key: 'offer_title', label: 'Offer Title', example: 'Great deals throughout our store', color: '#A855F7', desc: 'Matched offer title' },
-  { key: 'offer_discount', label: 'Offer Discount', example: 'the best wholesale prices', color: '#F43F5E', desc: 'Matched discount (e.g. 20% OFF)' },
-  { key: 'offer_product', label: 'Offer Product', example: 'your next household purchase', color: '#14B8A6', desc: 'Target product(s) for the offer' },
-  { key: 'offer_list', label: 'Offer List', example: '🏷️ 20% off Rice\n🏷️ 15% off Oil', color: '#D946EF', desc: 'Formatted list of all matched offers' },
+  { key: 'customer_name', label: 'Customer Name', group: 'Customer', example: 'Rahul Menon', fallback: 'Valued Customer', color: '#3ECF8E', desc: "Customer's full name" },
+  { key: 'segment', label: 'Segment', group: 'Customer', example: 'VIP', fallback: 'Member', color: '#F59E0B', desc: 'RFM segment (VIP, At-Risk…)' },
+  { key: 'shop_name', label: 'Shop Name', group: 'Customer', example: 'FreshMart Store', fallback: 'our store', color: '#22C55E', desc: 'Your shop name' },
+  { key: 'favorite_category', label: 'Favorite Category', group: 'Behavior', example: 'Electronics', fallback: 'popular picks', color: '#8B5CF6', desc: 'Top category by weighted affinity' },
+  { key: 'favorite_premium_product', label: 'Favorite Premium Product', group: 'Behavior', example: '4K Monitor', fallback: 'our premium collection', color: '#EC4899', desc: 'Top premium product in fav category' },
+  { key: 'favorite_bulk_product', label: 'Favorite Bulk Product', group: 'Behavior', example: 'Rice 5kg', fallback: 'family value packs', color: '#3B82F6', desc: 'Top bulk product by quantity' },
+  { key: 'second_favorite_premium_product', label: '2nd Premium Product', group: 'Behavior', example: 'Smart Watch', fallback: 'top upgrades', color: '#06B6D4', desc: 'Second highest premium product' },
+  { key: 'recently_bought_product', label: 'Recently Bought', group: 'Behavior', example: 'Olive Oil', fallback: 'your recent favorites', color: '#10B981', desc: 'Most recent product bought' },
+  { key: 'complementary_product', label: 'Complementary Product', group: 'Behavior', example: 'Burr Grinder', fallback: 'matching essentials', color: '#F97316', desc: 'Basket-Lift companion product' },
+  { key: 'offer_title', label: 'Top #1 Offer Title', group: 'Offers', example: 'VIP Weekend Special', fallback: 'Exclusive Store Deals', color: '#A855F7', desc: 'Single highest-ranked offer title (use Offer List for all offers)' },
+  { key: 'offer_discount', label: 'Top #1 Offer Discount', group: 'Offers', example: '20% OFF', fallback: 'Special Savings', color: '#F43F5E', desc: 'Single #1 matched discount (e.g. 20% OFF)' },
+  { key: 'offer_product', label: 'Top #1 Offer Product', group: 'Offers', example: 'Wireless Mouse', fallback: 'featured items', color: '#14B8A6', desc: 'Product name(s) for #1 matched offer' },
+  { key: 'offer_list', label: 'All Matched Offers (up to 5)', group: 'Offers', example: '🏷️ 20% off Rice\n🏷️ 15% off Oil', fallback: '', color: '#D946EF', desc: 'Multi-line list of ALL matched offers (Segment + Category + Product + Upsell)' },
+  { key: 'offer_valid_until', label: 'Offer Expiry Date', group: 'Offers', example: '2026-12-31', fallback: 'limited time', color: '#EAB308', desc: 'Offer valid-until date' },
+  { key: 'fixed_product', label: 'Fixed Spotlight Product', group: 'Fixed Campaign', example: 'Festive Gift Kit', fallback: 'Featured Product', color: '#60A5FA', desc: 'Product chosen in Fixed Campaign mode' },
 ];
 
 
-/* ── Quick starter templates ── */
+/* ── Quick starter templates (with fallback + optional offer blocks) ── */
 const QUICK_TEMPLATES = [
   {
     name: 'VIP Exclusive Offer', segment: 'vip',
-    content: `Hi {{customer_name}} 👑\n\nAs one of our VIP Champions, you deserve the best!\n\nYour favourite pick: {{favorite_premium_product}}\n\nWe have an exclusive offer waiting for you in {{favorite_category}}. Don't miss it! 🎁\n\nReply YES to know more.`
+    content: `Hi {{customer_name | Valued VIP}} 👑\n\nThank you for being a VIP Champion at {{shop_name | our store}}!\n\nYour top pick: *{{favorite_premium_product | our signature collection}}*\nPair it with *{{complementary_product | curated accessories}}* for an upgrade.\n{{#if offer_list}}\n🎁 *Your Exclusive VIP Offers:*\n{{offer_list}}\n{{/if}}\nReply YES to claim today!`
   },
   {
     name: 'Win-Back At-Risk', segment: 'at_risk',
-    content: `Hi {{customer_name}}, we miss you! 😢\n\nIt's been a while. We noticed you loved {{recently_bought_product}} — and we have something even better now.\n\nCome back today and enjoy a special discount just for you!\n\nReply BACK to claim your offer.`
+    content: `Hi {{customer_name | Friend}}, we miss you at {{shop_name | our store}}! 😢\n\nIt's been a while since you grabbed *{{recently_bought_product | your favorites}}*.\n{{#if offer_title}}\n🔥 *{{offer_title}}*: Enjoy *{{offer_discount}}* on {{offer_product | selected picks}}!\n{{/if}}\n{{#if offer_list}}\n{{offer_list}}\n{{/if}}\nReply BACK to claim your welcome-back deal.`
   },
   {
     name: 'Bulk Buyer Deal', segment: 'potential_bulk',
-    content: `Hello {{customer_name}}! 📦\n\nWe know you love buying in bulk — your top pick {{favorite_bulk_product}} is now available at a special rate!\n\nStock up and save more. Reply BULK to see the offer.`
+    content: `Hello {{customer_name | Partner}}! 📦\n\nStock up on *{{favorite_bulk_product | your favorite value packs}}* at {{shop_name | our store}}!\n{{#if offer_list}}\n💥 *Bulk Offers For You:*\n{{offer_list}}\n{{/if}}\nReply BULK to lock in wholesale rates.`
   },
   {
-    name: 'Loyalty Reward', segment: 'loyal_frequent',
-    content: `Hi {{customer_name}} ⚡\n\nYou're one of our most loyal customers and we appreciate that!\n\nAs a {{segment}} member, you get early access to new arrivals in {{favorite_category}}.\n\nPair {{favorite_premium_product}} with {{complementary_product}} for a complete experience!`
+    name: 'Loyalty & Fixed Spotlight', segment: 'loyal_frequent',
+    content: `Hi {{customer_name | Loyal Member}} ⚡\n\nBecause you love *{{favorite_category | shopping with us}}*, we picked something special for you!\n{{#if fixed_product}}\n⭐ Featured Spotlight: *{{fixed_product}}* {{#if offer_discount}}({{offer_discount}}){{/if}}\n{{/if}}\n{{#if offer_list}}\n{{offer_list}}\n{{/if}}\nVisit us or reply to reserve yours!`
   },
 ];
 
@@ -68,21 +71,40 @@ const WhatsAppBubble = ({ text }) => {
   return <>{lines}</>;
 };
 
-/* ── Template Form (with real customer preview) ── */
-const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
-  const [form, setForm] = useState(initial || { name: '', content: '', segment: 'all' });
+/* ── Template Form (with real customer, strategy, offer & fallback preview) ── */
+const TemplateForm = ({ initial, onSave, onCancel, saving, defaultShopId = '' }) => {
+  const initSegments = (() => {
+    if (Array.isArray(initial?.segments) && initial.segments.length > 0) return initial.segments;
+    if (initial?.segment) return [initial.segment];
+    return ['all'];
+  })();
+
+  const [form, setForm] = useState({
+    name: initial?.name || '',
+    content: initial?.content || '',
+    segment: initial?.segment || initSegments[0] || 'all',
+    segments: initSegments,
+    shop_id: initial?.shop_id !== undefined ? (initial.shop_id || '') : (defaultShopId || ''),
+  });
   const [showPreview, setShowPreview] = useState(true);
   const [showVarPopup, setShowVarPopup] = useState(false);
   const textareaRef = useRef(null);
 
   // Real preview state
   const [shops, setShops] = useState([]);
-  const [selectedShop, setSelectedShop] = useState('');
+  const [selectedShop, setSelectedShop] = useState(initial?.shop_id || defaultShopId || '');
   const [previewData, setPreviewData] = useState(null);
   const [availableCustomers, setAvailableCustomers] = useState([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewWarning, setPreviewWarning] = useState('');
+
+  // Preview offer/strategy simulator state
+  const [shopOffers, setShopOffers] = useState([]);
+  const [previewStrategy, setPreviewStrategy] = useState('automated');
+  const [previewUpsell, setPreviewUpsell] = useState(false);
+  const [previewFixedProduct, setPreviewFixedProduct] = useState('Festive Special Kit');
+  const [previewOfferId, setPreviewOfferId] = useState('');
 
   // Load shops once
   useEffect(() => {
@@ -92,13 +114,33 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
         const res = await shopsAPI.list();
         const list = res.data.shops || [];
         setShops(list);
-        if (list.length > 0) setSelectedShop(list[0].id);
+        if (!selectedShop && list.length > 0) setSelectedShop(list[0].id);
       } catch { /* ignore */ }
     };
     loadShops();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch preview when shop / segment / content / customer changes
+  // Load active offers when preview shop changes
+  useEffect(() => {
+    if (!selectedShop) { setShopOffers([]); return; }
+    const loadOffers = async () => {
+      try {
+        const { offersAPI } = await import('../lib/api');
+        const res = await offersAPI.list(selectedShop, true);
+        setShopOffers(res.data.offers || []);
+      } catch { setShopOffers([]); }
+    };
+    loadOffers();
+  }, [selectedShop]);
+
+  const previewSegment = (() => {
+    const specific = (form.segments || []).filter(s => s && s !== 'all');
+    if (specific.length > 0) return specific[0];
+    return form.segment !== 'all' ? form.segment : '';
+  })();
+
+  // Fetch preview when shop / segment / content / customer / strategy changes
   useEffect(() => {
     if (!selectedShop || !form.content) { setPreviewData(null); return; }
     const timeout = setTimeout(async () => {
@@ -107,8 +149,13 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
         const { shopsAPI } = await import('../lib/api');
         const res = await shopsAPI.previewTemplate(selectedShop, {
           template_text: form.content,
-          segment: form.segment !== 'all' ? form.segment : '',
+          segment: previewSegment,
           customer_id: selectedCustomerId || undefined,
+          offer_strategy: previewStrategy,
+          ai_mode: previewStrategy === 'automated',
+          fixed_product: previewStrategy === 'fixed' ? previewFixedProduct : undefined,
+          offer_id: previewOfferId || undefined,
+          enable_upsell: previewUpsell,
         });
         const d = res.data;
         setPreviewData(d);
@@ -119,27 +166,60 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
         setPreviewWarning(d.warning || '');
       } catch { setPreviewData(null); setPreviewWarning('Preview unavailable'); }
       finally { setPreviewLoading(false); }
-    }, 600); // debounce
+    }, 450);
     return () => clearTimeout(timeout);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedShop, form.content, form.segment, selectedCustomerId]);
+  }, [selectedShop, form.content, previewSegment, selectedCustomerId, previewStrategy, previewUpsell, previewFixedProduct, previewOfferId]);
 
-  // Fallback: if no shop selected, use dummy example preview
+  const toggleFormSegment = (segVal) => {
+    setSelectedCustomerId(''); // Clear stale customer from previous segment
+    setForm(f => {
+      const curr = Array.isArray(f.segments) ? f.segments : [f.segment || 'all'];
+      let next;
+      if (segVal === 'all') {
+        next = ['all'];
+      } else {
+        const withoutAll = curr.filter(s => s !== 'all');
+        next = withoutAll.includes(segVal)
+          ? withoutAll.filter(s => s !== segVal)
+          : [...withoutAll, segVal];
+        if (next.length === 0) next = ['all'];
+      }
+      return { ...f, segments: next, segment: next.length === 1 ? next[0] : 'all' };
+    });
+  };
+
+  // Fallback offline preview if no shop selected
   const fallbackPreview = (() => {
     let t = form.content || '';
-    SMART_VARS.forEach(v => { t = t.replace(new RegExp(`\\{\\{${v.key}\\}\\}`, 'g'), v.example); });
+    t = t.replace(/\{\{\s*#if\s+\w+\s*\}\}([\s\S]*?)\{\{\s*\/if\s*\}\}/g, '$1');
+    SMART_VARS.forEach(v => {
+      t = t.replace(new RegExp(`\\{\\{\\s*${v.key}(?:\\s*\\|[^}]+)?\\s*\\}\\}`, 'g'), v.example);
+    });
     return t;
   })();
 
-  const displayText = previewData?.hydrated_text || fallbackPreview;
+  const displayText = previewData?.hydrated_text ?? fallbackPreview;
 
-  const insertVar = (key) => {
+  const insertToken = (snippet) => {
     const ta = textareaRef.current;
-    if (!ta) { setForm(f => ({ ...f, content: f.content + `{{${key}}}` })); return; }
+    if (!ta) { setForm(f => ({ ...f, content: f.content + snippet })); return; }
     const s = ta.selectionStart, e = ta.selectionEnd;
-    const next = form.content.substring(0, s) + `{{${key}}}` + form.content.substring(e);
+    const next = form.content.substring(0, s) + snippet + form.content.substring(e);
     setForm(f => ({ ...f, content: next }));
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + key.length + 4, s + key.length + 4); }, 0);
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + snippet.length, s + snippet.length); }, 0);
+  };
+
+  const insertVar = (key, withFallback = false) => {
+    const meta = SMART_VARS.find(v => v.key === key);
+    if (withFallback && meta?.fallback) {
+      insertToken(`{{${key} | ${meta.fallback}}}`);
+    } else {
+      insertToken(`{{${key}}}`);
+    }
+  };
+
+  const insertOptionalOffersBlock = () => {
+    insertToken(`\n{{#if offer_list}}\n🎁 *Your Exclusive Offers:*\n{{offer_list}}\n{{/if}}\n`);
   };
 
   /* ── Preview Widget ── */
@@ -147,12 +227,51 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
     <div className="space-y-3">
       {/* Shop selector */}
       <div className="flex items-center gap-2">
-        <select value={selectedShop} onChange={e => { setSelectedShop(e.target.value); setSelectedCustomerId(''); }}
+        <select value={selectedShop} onChange={e => { setSelectedShop(e.target.value); setSelectedCustomerId(''); setPreviewOfferId(''); }}
           className="flex-1 bg-[#121212] border border-[#2E2E2E] rounded-lg px-2 py-1.5 text-xs outline-none">
           <option value="">Select shop for preview…</option>
           {shops.map(s => <option key={s.id} value={s.id}>{s.shop_name}</option>)}
         </select>
       </div>
+
+      {/* Strategy + Upsell test bar */}
+      {selectedShop && (
+        <div className="bg-[#121212] border border-[#2E2E2E] rounded-lg p-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex bg-[#1C1C1C] p-0.5 rounded border border-[#2E2E2E] text-[10px]">
+              <button type="button" onClick={() => setPreviewStrategy('automated')}
+                className={`px-2 py-1 rounded ${previewStrategy === 'automated' ? 'bg-[#3ECF8E] text-black font-semibold' : 'text-muted-foreground'}`}>
+                Automated
+              </button>
+              <button type="button" onClick={() => setPreviewStrategy('fixed')}
+                className={`px-2 py-1 rounded ${previewStrategy === 'fixed' ? 'bg-[#3B82F6] text-white font-semibold' : 'text-muted-foreground'}`}>
+                Fixed
+              </button>
+            </div>
+            {previewStrategy === 'automated' && (
+              <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer">
+                <input type="checkbox" checked={previewUpsell} onChange={e => setPreviewUpsell(e.target.checked)} className="rounded border-[#2E2E2E]" />
+                Test Upsell
+              </label>
+            )}
+          </div>
+          {previewStrategy === 'fixed' ? (
+            <input
+              type="text"
+              value={previewFixedProduct}
+              onChange={e => setPreviewFixedProduct(e.target.value)}
+              placeholder="Fixed product name…"
+              className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded px-2 py-1 text-xs outline-none"
+            />
+          ) : shopOffers.length > 0 && (
+            <select value={previewOfferId} onChange={e => setPreviewOfferId(e.target.value)}
+              className="w-full bg-[#1C1C1C] border border-[#2E2E2E] rounded px-2 py-1 text-[11px] outline-none text-muted-foreground">
+              <option value="">Auto-matched offer (Scored Engine)</option>
+              {shopOffers.map(o => <option key={o.id} value={o.id}>Pin: {o.title}</option>)}
+            </select>
+          )}
+        </div>
+      )}
 
       {/* Customer toggle */}
       {availableCustomers.length > 0 && (
@@ -167,21 +286,47 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
         </div>
       )}
 
-      {/* Warning */}
+      {/* Warnings */}
       {previewWarning && (
         <div className="text-[10px] bg-yellow-500/10 text-yellow-400 border border-yellow-500/20 rounded-lg px-2 py-1.5">
           ⚠ {previewWarning}
         </div>
       )}
+      {previewData?.tip && (
+        <div className="text-[10px] bg-[#8B5CF6]/10 text-[#C4B5FD] border border-[#8B5CF6]/30 rounded-lg px-2 py-1.5">
+          💡 {previewData.tip}
+        </div>
+      )}
+      {previewData?.empty_variables_used?.length > 0 && (
+        <div className="text-[10px] bg-[#3B82F6]/10 text-[#60A5FA] border border-[#3B82F6]/20 rounded-lg px-2 py-1.5">
+          Tip: Add fallback for empty variable(s): {previewData.empty_variables_used.map(v => `{{${v} | …}}`).join(', ')}
+        </div>
+      )}
 
-      {/* Customer badge */}
+      {/* Customer badge & behavioral summary */}
       {previewData?.used_customer && (
-        <div className="flex items-center gap-2 text-[10px]">
-          <div className="w-5 h-5 rounded-full bg-[#3ECF8E]/20 flex items-center justify-center text-[#3ECF8E] font-bold">
-            {previewData.used_customer.customer_name?.charAt(0) || '?'}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <div className="flex items-center gap-2">
+              <div className="w-5 h-5 rounded-full bg-[#3ECF8E]/20 flex items-center justify-center text-[#3ECF8E] font-bold">
+                {previewData.used_customer.customer_name?.charAt(0) || '?'}
+              </div>
+              <span className="text-white font-medium">{previewData.used_customer.customer_name}</span>
+              <span className="text-muted-foreground">· {previewData.used_customer.segment}</span>
+            </div>
+            {typeof previewData.matched_offers_count === 'number' && (
+              <span className="px-1.5 py-0.5 rounded bg-[#3ECF8E]/15 text-[#3ECF8E] font-mono">
+                {previewData.matched_offers_count} offer{previewData.matched_offers_count === 1 ? '' : 's'}
+              </span>
+            )}
           </div>
-          <span className="text-white font-medium">{previewData.used_customer.customer_name}</span>
-          <span className="text-muted-foreground">· {previewData.used_customer.segment}</span>
+          {previewData.customer_insights_summary?.favorite_category && (
+            <p className="text-[10px] text-muted-foreground pl-7">
+              Fav: <span className="text-gray-200">{previewData.customer_insights_summary.favorite_category}</span>
+              {previewData.customer_insights_summary.favorite_premium_product ? ` · Prem: ${previewData.customer_insights_summary.favorite_premium_product}` : ''}
+              {previewData.customer_insights_summary.favorite_bulk_product ? ` · Bulk: ${previewData.customer_insights_summary.favorite_bulk_product}` : ''}
+            </p>
+          )}
         </div>
       )}
 
@@ -217,26 +362,41 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
           </button>
         </div>
 
-        {/* Name */}
-        <div>
-          <label className="block text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">Template Name</label>
-          <input
-            value={form.name}
-            onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-            placeholder="e.g., Pongal VIP Offer"
-            className="w-full bg-[#121212] border border-[#2E2E2E] focus:border-[#3ECF8E] rounded-lg px-3 py-2.5 text-sm outline-none transition-colors"
-          />
+        {/* Name + Shop Scope */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="md:col-span-2">
+            <label className="block text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">Template Name</label>
+            <input
+              value={form.name}
+              onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
+              placeholder="e.g., Pongal VIP Offer"
+              className="w-full bg-[#121212] border border-[#2E2E2E] focus:border-[#3ECF8E] rounded-lg px-3 py-2.5 text-sm outline-none transition-colors"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">Shop Scope</label>
+            <select
+              value={form.shop_id}
+              onChange={e => setForm(f => ({ ...f, shop_id: e.target.value }))}
+              className="w-full bg-[#121212] border border-[#2E2E2E] focus:border-[#3ECF8E] rounded-lg px-3 py-2.5 text-sm outline-none transition-colors"
+            >
+              <option value="">All My Shops (Shared)</option>
+              {shops.map(s => <option key={s.id} value={s.id}>{s.shop_name} only</option>)}
+            </select>
+          </div>
         </div>
 
-        {/* Segment */}
+        {/* Multi-Segment Selector */}
         <div>
-          <label className="block text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">Target Segment</label>
+          <label className="block text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">
+            Target Segment(s) <span className="font-normal normal-case text-white/40">· Select one or combine multiple</span>
+          </label>
           <div className="flex flex-wrap gap-2">
             {segments.map(seg => {
               const Icon = seg.icon;
-              const active = form.segment === seg.value;
+              const active = (form.segments || []).includes(seg.value);
               return (
-                <button key={seg.value} onClick={() => setForm(f => ({ ...f, segment: seg.value }))}
+                <button type="button" key={seg.value} onClick={() => toggleFormSegment(seg.value)}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all ${active ? 'border-current' : 'border-[#2E2E2E] text-muted-foreground hover:border-[#3E3E3E]'}`}
                   style={active ? { color: seg.color, borderColor: seg.color, backgroundColor: seg.color + '18' } : {}}>
                   <Icon className="w-3.5 h-3.5" />{seg.label}
@@ -257,19 +417,30 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
           </div>
           <textarea ref={textareaRef} value={form.content}
             onChange={e => setForm(f => ({ ...f, content: e.target.value }))}
-            placeholder="Hi {{customer_name}}, we have something special for you…"
+            placeholder="Hi {{customer_name | Friend}}, check out {{offer_product | our featured picks}}!"
             rows={8}
             className="w-full bg-[#121212] border border-[#2E2E2E] focus:border-[#3ECF8E] rounded-lg p-3 text-sm outline-none resize-none transition-colors font-mono"
           />
-          <div className="flex items-center justify-between mt-1.5">
-            <p className="text-xs text-muted-foreground">{form.content.length} chars · Use <code className="text-[#3ECF8E]">{'{{variable}}'}</code> to personalise</p>
-            <button
-              type="button"
-              onClick={() => setShowVarPopup(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#3ECF8E]/10 text-[#3ECF8E] border border-[#3ECF8E]/30 rounded-lg hover:bg-[#3ECF8E]/20 transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5" />Insert Variable
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
+            <p className={`text-xs ${form.content.length > 700 ? 'text-yellow-400' : 'text-muted-foreground'}`}>
+              {form.content.length} chars {form.content.length > 700 ? '· Long WhatsApp message' : ''} · Supports <code className="text-[#3ECF8E]">{'{{var | fallback}}'}</code> &amp; <code className="text-[#3ECF8E]">{'{{#if var}}…{{/if}}'}</code>
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={insertOptionalOffersBlock}
+                className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#8B5CF6]/10 text-[#C084FC] border border-[#8B5CF6]/30 rounded-lg hover:bg-[#8B5CF6]/20 transition-colors"
+              >
+                + Offers Block
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowVarPopup(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#3ECF8E]/10 text-[#3ECF8E] border border-[#3ECF8E]/30 rounded-lg hover:bg-[#3ECF8E]/20 transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5" />Insert Variable
+              </button>
+            </div>
           </div>
         </div>
 
@@ -289,21 +460,31 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
               </div>
               <div className="overflow-y-auto flex-1 space-y-1.5 pr-1">
                 {SMART_VARS.map(v => (
-                  <button
+                  <div
                     key={v.key}
-                    onClick={() => { insertVar(v.key); setShowVarPopup(false); }}
-                    className="w-full group flex items-start gap-3 p-3 rounded-lg hover:bg-[#2E2E2E]/60 transition-colors text-left"
+                    className="w-full group flex items-start gap-3 p-2.5 rounded-lg hover:bg-[#2E2E2E]/60 transition-colors text-left"
                   >
                     <div className="w-2.5 h-2.5 rounded-full mt-1.5 flex-shrink-0" style={{ backgroundColor: v.color }} />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <code className="text-sm font-mono" style={{ color: v.color }}>{`{{${v.key}}}`}</code>
-                        <span className="text-[10px] text-[#3ECF8E] opacity-0 group-hover:opacity-100 transition-opacity font-medium">+ Insert</span>
+                        <code className="text-xs font-mono" style={{ color: v.color }}>{`{{${v.key}}}`}</code>
+                        <div className="flex gap-1.5">
+                          <button type="button" onClick={() => { insertVar(v.key, false); setShowVarPopup(false); }}
+                            className="text-[10px] px-1.5 py-0.5 rounded bg-[#3ECF8E]/10 text-[#3ECF8E] hover:bg-[#3ECF8E]/20 font-medium">
+                            + Plain
+                          </button>
+                          {v.fallback && (
+                            <button type="button" onClick={() => { insertVar(v.key, true); setShowVarPopup(false); }}
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-[#3B82F6]/10 text-[#60A5FA] hover:bg-[#3B82F6]/20 font-medium">
+                              + Fallback
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <p className="text-xs text-muted-foreground">{v.desc}</p>
                       <p className="text-[10px] text-white/40 italic">e.g. {v.example}</p>
                     </div>
-                  </button>
+                  </div>
                 ))}
               </div>
               <div className="pt-3 mt-3 border-t border-[#2E2E2E]">
@@ -338,20 +519,21 @@ const TemplateForm = ({ initial, onSave, onCancel, saving }) => {
         <div className="bg-[#1C1C1C] border border-[#2E2E2E] rounded-xl p-4">
           <div className="flex items-center gap-2 mb-3">
             <Sparkles className="w-4 h-4 text-[#3ECF8E]" />
-            <span className="text-sm font-semibold">11 Smart Variables</span>
+            <span className="text-sm font-semibold">{SMART_VARS.length} Smart Variables</span>
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 max-h-[300px] overflow-y-auto pr-1">
             {SMART_VARS.map(v => (
               <div key={v.key} className="group flex items-start gap-2 p-2 rounded-lg hover:bg-[#2E2E2E]/60 transition-colors cursor-pointer"
-                onClick={() => insertVar(v.key)}>
+                onClick={() => insertVar(v.key, Boolean(v.fallback))}>
                 <div className="w-2 h-2 rounded-full mt-1.5 flex-shrink-0" style={{ backgroundColor: v.color }} />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-1">
                     <code className="text-xs font-mono" style={{ color: v.color }}>{`{{${v.key}}}`}</code>
-                    <span className="text-[10px] text-[#3ECF8E] opacity-0 group-hover:opacity-100 transition-opacity font-medium">+ Insert</span>
+                    <span className="text-[10px] text-[#3ECF8E] opacity-0 group-hover:opacity-100 transition-opacity font-medium">
+                      {v.fallback ? '+ Fallback' : '+ Insert'}
+                    </span>
                   </div>
                   <p className="text-[10px] text-muted-foreground truncate">{v.desc}</p>
-                  <p className="text-[10px] text-white/40 italic">e.g. {v.example}</p>
                 </div>
               </div>
             ))}
@@ -407,16 +589,18 @@ const TemplatesPage = () => {
   const handleSave = async (form) => {
     setSaving(true);
     try {
+      const payload = {
+        name: form.name,
+        content: form.content,
+        segment: form.segment || 'all',
+        segments: form.segments || [form.segment || 'all'],
+        shop_id: form.shop_id ? form.shop_id : null,
+      };
       if (editing?.id) {
-        // update — try update endpoint, fall back to delete+create
-        try { await templatesAPI.update(editing.id, form); }
-        catch {
-          await templatesAPI.delete(editing.id);
-          await templatesAPI.create({ ...form, placeholders: [] });
-        }
+        await templatesAPI.update(editing.id, payload);
         toast.success('Template updated');
       } else {
-        await templatesAPI.create({ ...form, placeholders: [] });
+        await templatesAPI.create(payload);
         toast.success('Template created');
       }
       setMode('list'); setEditing(null); await load();
@@ -441,7 +625,13 @@ const TemplatesPage = () => {
   const handleDuplicate = async (t, e) => {
     e.stopPropagation();
     try {
-      await templatesAPI.create({ name: t.name + ' (Copy)', content: t.content, segment: t.segment, placeholders: [] });
+      await templatesAPI.create({
+        name: t.name + ' (Copy)',
+        content: t.content,
+        segment: t.segment || 'all',
+        segments: t.segments || [t.segment || 'all'],
+        shop_id: t.shop_id || null,
+      });
       toast.success('Duplicated');
       await load();
     } catch { toast.error('Failed to duplicate'); }
@@ -451,10 +641,15 @@ const TemplatesPage = () => {
     setEditing(null);
     setMode('create');
     // pre-fill via editing state trick
-    setEditing({ name: qt.name, content: qt.content, segment: qt.segment });
+    setEditing({ name: qt.name, content: qt.content, segment: qt.segment, segments: [qt.segment] });
   };
 
-  const filtered = filter === 'all' ? templates : templates.filter(t => t.segment === filter || t.segment === 'all');
+  const filtered = filter === 'all'
+    ? templates
+    : templates.filter(t => {
+        const segs = Array.isArray(t.segments) && t.segments.length > 0 ? t.segments : [t.segment || 'all'];
+        return segs.includes(filter) || segs.includes('all') || t.segment === filter || t.segment === 'all';
+      });
   const segMap = Object.fromEntries(segments.map(s => [s.value, s]));
 
   if (loading) return <div className="p-8 text-center text-muted-foreground animate-pulse">Loading templates…</div>;
@@ -476,7 +671,7 @@ const TemplatesPage = () => {
             </button>
           )}
           <h1 className="text-4xl font-bold mb-1" style={{ fontFamily: 'Chivo, sans-serif' }}>Message Templates</h1>
-          <p className="text-muted-foreground text-sm">{templates.length} templates · 11 smart personalisation variables</p>
+          <p className="text-muted-foreground text-sm">{templates.length} templates · {SMART_VARS.length} smart personalisation variables</p>
         </div>
         {mode === 'list' && (
           <button onClick={() => { setEditing(null); setMode('create'); }}
@@ -490,6 +685,7 @@ const TemplatesPage = () => {
       {(mode === 'create' || mode === 'edit') && (
         <TemplateForm
           initial={editing}
+          defaultShopId={redirectState.prefilledShopId || ''}
           onSave={handleSave}
           onCancel={() => { setMode('list'); setEditing(null); }}
           saving={saving}
@@ -564,20 +760,32 @@ const TemplatesPage = () => {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 {filtered.map(t => {
-                  const seg = segMap[t.segment || 'all'] || segMap.all;
-                  const Icon = seg.icon;
-                  // Extract variables used
-                  const usedVars = SMART_VARS.filter(v => t.content?.includes(`{{${v.key}}}`));
+                  const cardSegs = (Array.isArray(t.segments) && t.segments.length > 0 ? t.segments : [t.segment || 'all']);
+                  // Extract variables used (supporting {{var | fallback}})
+                  const usedVars = SMART_VARS.filter(v => new RegExp(`\\{\\{\\s*(?:#if\\s+)?${v.key}(?:\\s*\\|[^}]*)?\\s*\\}\\}`).test(t.content || ''));
                   return (
                     <div key={t.id} className="bg-[#1C1C1C] border border-[#2E2E2E] rounded-xl p-5 hover:border-[#3ECF8E]/40 transition-all group relative flex flex-col">
                       {/* Top */}
                       <div className="flex items-start justify-between mb-3">
                         <div className="flex-1 min-w-0">
                           <h3 className="font-semibold truncate mb-1">{t.name}</h3>
-                          <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full border"
-                            style={{ color: seg.color, borderColor: seg.color + '50', backgroundColor: seg.color + '15' }}>
-                            <Icon className="w-2.5 h-2.5" />{seg.label}
-                          </span>
+                          <div className="flex flex-wrap gap-1">
+                            {cardSegs.map(sk => {
+                              const sc = segMap[sk] || segMap.all;
+                              const SIcon = sc.icon;
+                              return (
+                                <span key={sk} className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full border"
+                                  style={{ color: sc.color, borderColor: sc.color + '50', backgroundColor: sc.color + '15' }}>
+                                  <SIcon className="w-2.5 h-2.5" />{sc.label}
+                                </span>
+                              );
+                            })}
+                            {!t.shop_id ? (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#2E2E2E] text-gray-400">Shared</span>
+                            ) : (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#3ECF8E]/10 text-[#3ECF8E]">Shop-Scoped</span>
+                            )}
+                          </div>
                         </div>
                         {/* Actions */}
                         <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity ml-2">

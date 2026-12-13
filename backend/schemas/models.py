@@ -24,15 +24,15 @@ from enum import Enum
 
 class CustomerCategory(str, Enum):
     """
-    Customer classification categories — 6-tier Hybrid RFM+B Intelligence.
-    
-    Waterfall order (Phase 1 additions in comments):
+    Customer classification categories — Adaptive Percentile RFM+B Intelligence.
 
-      Rule 1: VIP            — rfm_score ≥ 12 AND (m_score ≥ 4 OR f_score ≥ 4)
-      Rule 2: AT_RISK        — r_score ≤ 2 + (f+m)≥5  OR  prev=VIP/Loyal AND recency_days≥30
-      Rule 3: POTENTIAL_BULK — 5≤total≤11 AND b_score≥4
-      Rule 4: LOYAL_FREQUENT — 5≤total≤11 AND f_score≥3 AND f≥m
-      Rule 5: BORING         — everything else (display as "Occasional" in frontend)
+    Evaluated top-to-bottom per shop (no hardcoded score cutoffs):
+      Rule 1: VIP            — value_score >= P80 AND max(p_m, p_f) >= 0.60 AND active AND freq >= 2
+      Rule 2: AT_RISK        — recency_days > dynamic IPT churn threshold AND repeat/high-spend equity
+      Rule 3: POTENTIAL_BULK — p_b >= 0.75 (Q3+) AND p_b >= p_f AND value_score >= P25 AND active
+      Rule 4: LOYAL_FREQUENT — (p_f >= 0.60 OR p_m >= 0.60) AND active AND (freq >= 2 OR p_m >= 0.80)
+      Rule 5: BORING         — baseline catch-all (displayed as "Occasional" in UI)
+      Rule 6: DORMANT        — previously active customer with zero transactions in current ledger
     """
 
     VIP            = "vip"            # Champions
@@ -305,6 +305,10 @@ class CustomerInsightResponse(BaseModel):
     r_score: Optional[int] = None
     f_score: Optional[int] = None
     m_score: Optional[int] = None
+    b_score: Optional[int] = None
+    value_score: Optional[float] = None
+    is_churning: Optional[bool] = None
+    bulkiness: Optional[float] = None
     recency_days: Optional[int] = None
     frequency: Optional[int] = None
     monetary: Optional[float] = None
@@ -322,16 +326,20 @@ class MessageTemplateCreate(BaseModel):
     name: str
     content: str
     segment: Optional[str] = "all"
+    segments: Optional[List[str]] = None  # Multi-segment sharing (optional)
 
 
 class MessageTemplateResponse(BaseModel):
     """Message template response."""
     id: str
+    shop_id: Optional[str] = None
     name: str
     content: str
     placeholders: List[str]
     segment: str
+    segments: List[str] = []
     created_at: str
+    updated_at: Optional[str] = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -350,9 +358,12 @@ class BatchCreate(BaseModel):
     batch_size: int
     start_time: datetime
     priority: int = 0
+    offer_strategy: Optional[str] = None              # "automated" | "fixed"
     ai_mode: bool = False
     enable_upsell: bool = False                       # NEW: enable upsell offer matching
     fixed_product: Optional[str] = None
+    fixed_offer_id: Optional[str] = None              # Optional pinned offer for fixed strategy
+    fixed_discount: Optional[str] = None              # Optional custom discount label for fixed kit
     period_tag: Optional[str] = None                  # NEW: which period this campaign covers
 
 

@@ -5,6 +5,10 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
   * {
     @apply border-[#2E2E2E];
   }
@@ -14,6 +18,17 @@
     font-family: 'Inter', sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  select {
+    color-scheme: dark;
+    background-color: #1C1C1C;
+    color: #ffffff;
+  }
+
+  select option {
+    background-color: #1C1C1C;
+    color: #ffffff;
   }
   
   h1, h2, h3, h4, h5, h6 {

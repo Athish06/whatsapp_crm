@@ -89,44 +89,20 @@ class ProductService:
         # Drop rows with empty product_id
         df = df[df["product_id"].str.len() > 0]
 
-        # ── Premium Classification (per-category std dev) ──────────────────
-        # Compute per-category mean/std for more accurate thresholds
-        cat_stats = df.groupby("category")["price"].agg(["mean", "std"]).reset_index()
-        cat_stats.columns = ["category", "cat_mean", "cat_std"]
-        df = df.merge(cat_stats, on="category", how="left")
+        # ── Unified Premium & Bulk Tagging (Q80 quantile + hybrid bulk rules) ──
+        from utils.level2_profiler import tag_premium_products, tag_bulk_products
+        df = tag_premium_products(df)
+        df = tag_bulk_products(df)
 
-        def _premium_threshold(row):
-            std = row["cat_std"]
-            mean = row["cat_mean"]
-            if pd.isna(std) or std == 0:
-                return mean * 1.15
-            return mean + 1.0 * std
+        def _derive_ptype(row):
+            if row["is_premium"]:
+                return "premium"
+            if row["is_bulk"]:
+                return "bulk"
+            return "daily"
 
-        df["premium_threshold"] = df.apply(_premium_threshold, axis=1)
-
-        # ── Bulk Classification ────────────────────────────────────────────
-        bulk_keywords = ["kg", "kgs", "pack", "bundle", "box", "carton", "dozen",
-                         "liter", "litre", "litres", "sack", "pouch", "crate"]
-
-        def classify_product(row):
-            is_prem = row["price"] > row["premium_threshold"]
-            is_blk = any(kw in str(row["unit"]).lower() for kw in bulk_keywords)
-            # product_type string for level2_profiler backward compat
-            if is_prem:
-                ptype = "premium"
-            elif is_blk:
-                ptype = "bulk"
-            else:
-                ptype = "daily"
-            return is_prem, is_blk, ptype
-
-        results = df.apply(classify_product, axis=1, result_type="expand")
-        df["is_premium"] = results[0]
-        df["is_bulk"] = results[1]
-        df["product_type"] = results[2]
-
-        # Drop helper columns
-        df = df.drop(columns=["cat_mean", "cat_std", "premium_threshold"], errors="ignore")
+        df["product_type"] = df.apply(_derive_ptype, axis=1)
+        df = df.drop(columns=["is_luxury"], errors="ignore")
 
         # Products are upserted by (shop_id, product_id) — existing catalog is preserved.
         # Re-uploading a smaller file only updates/adds those rows, never deletes others.

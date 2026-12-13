@@ -39,15 +39,21 @@ Timing Parameters:
 """
 import logging
 import asyncio
+import os
 import random
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Set
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.interval import IntervalTrigger
+try:
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from apscheduler.triggers.interval import IntervalTrigger
+except ImportError:  # pragma: no cover - optional in lightweight test environments
+    AsyncIOScheduler = None
+    IntervalTrigger = None
+from pymongo import ReturnDocument
 
 from services.provider_adapter import ProviderAdapter
-from services.whatsapp_sender import _now_ist, _next_day_9am_ist_utc
+from services.whatsapp_sender import _now_ist, _next_working_window_ist_utc
 
 logger = logging.getLogger(__name__)
 
@@ -80,127 +86,245 @@ class SchedulerWorker:
 
     def __init__(self, db: Any):
         self.db = db
-        self.scheduler = AsyncIOScheduler()
+        self.scheduler = AsyncIOScheduler() if AsyncIOScheduler is not None else None
         self._processing = False  # Guard against overlapping cycles
+        self._fallback_task: Optional[asyncio.Task] = None
+        self._stop_event: Optional[asyncio.Event] = None
 
     # ──────────────────────────────────────────────────────────────────────
     # Lifecycle: start / stop
     # ──────────────────────────────────────────────────────────────────────
 
+    async def _asyncio_poll_loop(self):
+        """Built-in asyncio interval loop used when APScheduler is not installed."""
+        logger.info(
+            f"✓ Scheduler worker started via native asyncio loop "
+            f"(poll={POLL_INTERVAL_SECONDS}s, batch={MICRO_BATCH_SIZE})"
+        )
+        while self._stop_event and not self._stop_event.is_set():
+            try:
+                await self._poll_cycle()
+            except asyncio.CancelledError:
+                break
+            except Exception as err:
+                logger.error(f"Native scheduler loop tick error: {err}", exc_info=True)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=POLL_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
     def start(self):
-        """Start the scheduler polling heartbeat."""
-        if self.scheduler.running:
-            logger.warning("Scheduler worker already running")
+        """Start the scheduler polling heartbeat (APScheduler or native asyncio fallback)."""
+        if self.scheduler is not None and IntervalTrigger is not None:
+            if self.scheduler.running:
+                logger.warning("Scheduler worker already running")
+                return
+
+            self.scheduler.add_job(
+                self._poll_cycle,
+                trigger=IntervalTrigger(seconds=POLL_INTERVAL_SECONDS),
+                id="scheduler_worker_poll",
+                name="Scheduler Worker Poll",
+                max_instances=1,
+                replace_existing=True,
+            )
+            self.scheduler.start()
+            logger.info(
+                f"✓ Scheduler worker started "
+                f"(poll={POLL_INTERVAL_SECONDS}s, batch={MICRO_BATCH_SIZE}, "
+                f"jitter={INTER_MSG_JITTER_MIN}-{INTER_MSG_JITTER_MAX}s, "
+                f"backoff=[15s,30s], gate=DummyGateProvider/MD5)"
+            )
             return
 
-        self.scheduler.add_job(
-            self._poll_cycle,
-            trigger=IntervalTrigger(seconds=POLL_INTERVAL_SECONDS),
-            id="scheduler_worker_poll",
-            name="Scheduler Worker Poll",
-            max_instances=1,
-            replace_existing=True,
-        )
-        self.scheduler.start()
-        logger.info(
-            f"✓ Scheduler worker started "
-            f"(poll={POLL_INTERVAL_SECONDS}s, batch={MICRO_BATCH_SIZE}, "
-            f"jitter={INTER_MSG_JITTER_MIN}-{INTER_MSG_JITTER_MAX}s, "
-            f"backoff=[15s,30s], gate=DummyGateProvider/MD5)"
-        )
+        # Fallback: run natively on the running FastAPI asyncio event loop
+        if self._fallback_task and not self._fallback_task.done():
+            logger.warning("Native asyncio scheduler worker already running")
+            return
+        self._stop_event = asyncio.Event()
+        self._fallback_task = asyncio.create_task(self._asyncio_poll_loop())
+        logger.warning("APScheduler not installed; running scheduler on native asyncio fallback loop")
 
     def stop(self):
         """Stop the scheduler gracefully."""
-        if self.scheduler.running:
+        if self.scheduler and self.scheduler.running:
             self.scheduler.shutdown(wait=True)
             logger.info("✓ Scheduler worker stopped")
+        if self._stop_event:
+            self._stop_event.set()
+        if self._fallback_task and not self._fallback_task.done():
+            self._fallback_task.cancel()
+            logger.info("✓ Native asyncio scheduler worker stopped")
 
     # ──────────────────────────────────────────────────────────────────────
     # Core poll cycle
     # ──────────────────────────────────────────────────────────────────────
 
+    async def _upsert_heartbeat(self, now: datetime, status: str, queue_depth: int = 0, active_campaigns: int = 0):
+        """Record scheduler worker heartbeat in MongoDB for monitoring observability."""
+        try:
+            await self.db.system_health.update_one(
+                {"_id": "scheduler_worker"},
+                {"$set": {
+                    "last_tick_at": now,
+                    "last_tick_iso": now.isoformat(),
+                    "status": status,
+                    "queue_depth": queue_depth,
+                    "active_campaigns": active_campaigns,
+                    "provider_mode": os.environ.get("PROVIDER_MODE", "mock").lower().strip(),
+                }},
+                upsert=True,
+            )
+        except Exception as hb_err:
+            logger.debug(f"[Worker] Heartbeat update skipped: {hb_err}")
+
     async def _poll_cycle(self):
         """
         Main heartbeat — fires every POLL_INTERVAL_SECONDS.
-        Queries MongoDB for due messages, processes them through the 6-state machine.
+        Uses active-campaign filtering + atomic find_one_and_update claiming
+        to eliminate paused-campaign starvation and mid-batch staleness.
         """
         if self._processing:
             return  # Previous cycle still running — skip
         self._processing = True
 
         try:
-            # ── Working Hours Gate ────────────────────────────────────────
-            hour_ist = _now_ist().hour
-            if not (WORKING_HOURS_START <= hour_ist < WORKING_HOURS_END):
-                logger.debug(
-                    f"[Worker] Outside working hours ({hour_ist}:xx IST). Disabled for testing."
-                )
-                # return  # TEMPORARILY DISABLED FOR TESTING
+            current_time = datetime.now(timezone.utc)
+
+            # ── Working Hours Gate (configurable via ENFORCE_WORKING_HOURS) ──
+            enforce_hours = os.environ.get("ENFORCE_WORKING_HOURS", "false").lower() == "true"
+            if enforce_hours:
+                hour_ist = _now_ist().hour
+                if not (WORKING_HOURS_START <= hour_ist < WORKING_HOURS_END):
+                    logger.debug(f"[Worker] Outside working hours ({hour_ist}:xx IST).")
+                    await self._upsert_heartbeat(current_time, status="outside_working_hours")
+                    return
 
             # ── Orphan Recovery: release stale 'processing' records ───────
             await self._recover_orphans()
 
-            current_time = datetime.now(timezone.utc)
+            # ── Promote due scheduled campaigns to sending ────────────────
+            await self.db.campaigns.update_many(
+                {"status": "scheduled", "start_time": {"$lte": current_time}},
+                {"$set": {"status": "sending", "updated_at": current_time}},
+            )
 
-            # ── Time-Window Fetch ─────────────────────────────────────────
-            # Query: status IN ['pending','retry_wait'] AND next_attempt_at <= now
-            query = {
-                "status": {"$in": ["pending", "retry_wait"]},
-                "next_attempt_at": {"$lte": current_time},
-            }
-            cursor = self.db.messages.find(
-                query, {"_id": 0}
-            ).sort([
-                ("priority", 1),          # VIP first (priority=1)
-                ("next_attempt_at", 1),   # Oldest due first
-            ]).limit(MICRO_BATCH_SIZE)
+            # ── Active-Campaign Pre-Filter (eliminates paused starvation) ─
+            active_camp_docs = await self.db.campaigns.find(
+                {
+                    "status": "sending",
+                    "$or": [
+                        {"cooldown_until": None},
+                        {"cooldown_until": {"$exists": False}},
+                        {"cooldown_until": {"$lte": current_time}},
+                    ],
+                },
+                {"_id": 1},
+            ).to_list(None)
+            active_cids: List[str] = [c["_id"] for c in active_camp_docs]
 
-            items = await cursor.to_list(length=MICRO_BATCH_SIZE)
-
-            if not items:
-                # ── Dynamic Macro Consolidation (Auto-Complete Check) ─────
-                await self._auto_complete_campaigns()
-                return  # Nothing due — silent return
-
-            logger.info(f"[Worker] Picked up {len(items)} due items")
-
+            touched_batches: Set[str] = set()
+            touched_campaigns: Set[str] = set()
             processed = 0
-            for item in items:
-                # ── Manual State Interrupt Check ──
-                campaign_id = item.get("campaign_id")
-                if campaign_id:
-                    campaign = await self.db.campaigns.find_one(
-                        {"_id": campaign_id},
-                        {"_id": 0, "status": 1},
+
+            for _ in range(MICRO_BATCH_SIZE):
+                claim_filter: Dict[str, Any] = {
+                    "$or": [{"campaign_id": {"$in": active_cids}}, {"campaign_id": None}],
+                    "status": {"$in": ["pending", "retry_wait"]},
+                    "next_attempt_at": {"$lte": current_time},
+                }
+                item = await self.db.messages.find_one_and_update(
+                    claim_filter,
+                    {
+                        "$set": {
+                            "status": "processing",
+                            "locked_at": current_time,
+                            "processing_started_at": current_time.isoformat(),
+                            "updated_at": current_time.isoformat(),
+                        },
+                        "$inc": {"attempt_count": 1, "retry_count": 1},
+                    },
+                    sort=[("priority", 1), ("next_attempt_at", 1)],
+                    return_document=ReturnDocument.AFTER,
+                )
+                if not item:
+                    break
+
+                bid = item.get("batch_id")
+                cid = item.get("campaign_id")
+                if bid:
+                    touched_batches.add(bid)
+                if cid:
+                    touched_campaigns.add(cid)
+
+                # Safety check in case campaign was cancelled mid-tick
+                if cid:
+                    camp = await self.db.campaigns.find_one(
+                        {"_id": cid}, {"_id": 0, "status": 1}
                     )
-                    if campaign:
-                        c_status = campaign.get("status", "")
+                    if camp:
+                        c_status = camp.get("status", "")
                         if c_status == "paused":
-                            logger.info(
-                                f"[Worker] Campaign {campaign_id} is paused — "
-                                f"skipping item {item.get('id')}"
+                            await self.db.messages.update_one(
+                                {"id": item["id"]},
+                                {
+                                    "$set": {"status": "pending", "locked_at": None, "updated_at": current_time.isoformat()},
+                                    "$inc": {"attempt_count": -1, "retry_count": -1},
+                                },
                             )
+                            active_cids = [c for c in active_cids if c != cid]
                             continue
                         if c_status in ("cancelled", "stopped"):
                             await self._cancel_item(item)
                             continue
 
-                # ── Process the item (hard 45s timeout to break any deadlock) ──
+                # Process claimed item inside 45s timeout guard
+                cooled_down = False
                 try:
-                    await asyncio.wait_for(self._process_item(item), timeout=45.0)
+                    cooled_down = await asyncio.wait_for(self._process_claimed_item(item), timeout=45.0)
                 except asyncio.TimeoutError:
-                    logger.error(
-                        f"[Worker] ✗ TIMEOUT processing item {item.get('id')} — deadlock broken."
+                    logger.error(f"[Worker] ✗ TIMEOUT processing item {item.get('id')} — moving to retry_wait.")
+                    this_attempt = int(item.get("attempt_count", 1))
+                    cooled_down = await self._handle_transient_failure(
+                        item,
+                        {"error": "worker_timeout", "outcome": "temporary", "reschedule_at": None},
+                        datetime.now(timezone.utc),
+                        this_attempt,
                     )
                 except Exception as ex:
-                    logger.error(
-                        f"[Worker] ✗ Unhandled exception processing item {item.get('id')}: {ex}"
+                    logger.error(f"[Worker] ✗ Unhandled exception processing item {item.get('id')}: {ex}")
+                    this_attempt = int(item.get("attempt_count", 1))
+                    await self._handle_transient_failure(
+                        item,
+                        {"error": str(ex), "outcome": "temporary", "reschedule_at": None},
+                        datetime.now(timezone.utc),
+                        this_attempt,
                     )
-                processed += 1
 
-                # ── Inter-message jitter (demo-friendly, fast) ──
+                processed += 1
+                if cooled_down and cid:
+                    active_cids = [c for c in active_cids if c != cid]
+
                 jitter = random.uniform(INTER_MSG_JITTER_MIN, INTER_MSG_JITTER_MAX)
                 await asyncio.sleep(jitter)
+
+            # Cycle-end batch & campaign stats consolidation (~8x fewer DB aggregations)
+            for bid in touched_batches:
+                await self._update_batch_stats(bid, "")
+            for cid in touched_campaigns:
+                await self._update_campaign_stats(cid)
+
+            await self._auto_complete_campaigns()
+
+            queue_depth = await self.db.messages.count_documents(
+                {"status": {"$in": ["pending", "retry_wait", "processing"]}}
+            )
+            await self._upsert_heartbeat(
+                datetime.now(timezone.utc),
+                status="healthy",
+                queue_depth=queue_depth,
+                active_campaigns=len(active_cids),
+            )
 
             if processed > 0:
                 logger.info(f"[Worker] Cycle complete: {processed} items processed")
@@ -217,20 +341,25 @@ class SchedulerWorker:
     async def _recover_orphans(self):
         """
         Detect messages stuck in 'processing' longer than ORPHAN_THRESHOLD_SECONDS.
-        These are caused by a previous server crash or hard timeout.
-        Reset them to 'retry_wait' (or 'pending' if attempt_count == 0) with
-        incremented attempt_count so they can be retried cleanly.
+        Because attempt_count was already incremented atomically at claim time,
+        recovery evaluates attempt_count without double-incrementing.
         """
-        threshold = datetime.now(timezone.utc) - timedelta(seconds=ORPHAN_THRESHOLD_SECONDS)
+        now = datetime.now(timezone.utc)
+        threshold = now - timedelta(seconds=ORPHAN_THRESHOLD_SECONDS)
         orphan_cursor = self.db.messages.find({
             "status": "processing",
-            "updated_at": {"$lt": threshold.isoformat()}
-        }, {"_id": 0, "id": 1, "attempt_count": 1})
+            "$or": [
+                {"locked_at": {"$lt": threshold}},
+                {"locked_at": {"$exists": False}, "updated_at": {"$lt": threshold.isoformat()}},
+            ],
+        }, {"_id": 0, "id": 1, "attempt_count": 1, "retry_count": 1})
         orphans = await orphan_cursor.to_list(length=50)
         for orphan in orphans:
             orphan_id = orphan.get("id")
-            attempt_count = orphan.get("attempt_count", 0) + 1
-            now_iso = datetime.now(timezone.utc).isoformat()
+            attempt_count = max(int(orphan.get("attempt_count", 0) or 0), int(orphan.get("retry_count", 0) or 0))
+            if attempt_count == 0:
+                attempt_count = 1
+            now_iso = now.isoformat()
             if attempt_count >= MAX_RETRY_COUNT:
                 await self.db.messages.update_one(
                     {"id": orphan_id},
@@ -238,6 +367,8 @@ class SchedulerWorker:
                         "status": "failed_permanently",
                         "failure_reason": "worker_crash_or_timeout",
                         "attempt_count": attempt_count,
+                        "retry_count": attempt_count,
+                        "locked_at": None,
                         "dlq_at": now_iso,
                         "updated_at": now_iso,
                     }}
@@ -245,13 +376,15 @@ class SchedulerWorker:
                 logger.error(f"[Worker] ⚠ Orphan {orphan_id} exhausted retries → failed_permanently")
             else:
                 backoff = RETRY_BACKOFF_BY_ATTEMPT.get(attempt_count, 30)
-                next_retry = datetime.now(timezone.utc) + timedelta(seconds=backoff)
+                next_retry = now + timedelta(seconds=backoff)
                 await self.db.messages.update_one(
                     {"id": orphan_id},
                     {"$set": {
                         "status": "retry_wait",
                         "failure_reason": "worker_crash_or_timeout",
                         "attempt_count": attempt_count,
+                        "retry_count": attempt_count,
+                        "locked_at": None,
                         "next_attempt_at": next_retry,
                         "updated_at": now_iso,
                     }}
@@ -259,88 +392,59 @@ class SchedulerWorker:
                 logger.warning(f"[Worker] ⚠ Orphan {orphan_id} recovered → retry_wait (attempt {attempt_count})")
 
     # ──────────────────────────────────────────────────────────────────────
-    # Process a single queue item
+    # Process a single claimed queue item
     # ──────────────────────────────────────────────────────────────────────
 
-    async def _process_item(self, item: Dict[str, Any]):
+    async def _process_claimed_item(self, item: Dict[str, Any]) -> bool:
         """
-        Process a single messages item through the 6-state machine.
-        Uses attempt_count (reads retry_count as fallback for old messages).
+        Process an already-claimed message through the 6-state machine.
+        Returns True if the campaign entered rate-limit/provider cooldown.
         """
         item_id = item.get("id")
         phone = item.get("phone_number", "")
-        user_id = item.get("user_id", "")
         now = datetime.now(timezone.utc)
+        this_attempt = max(int(item.get("attempt_count", 1) or 1), 1)
 
-        # Read attempt_count (new field) — fallback to retry_count for backward compat
-        current_attempt = item.get("attempt_count", item.get("retry_count", 0))
-        # Increment BEFORE calling the gate (attempt 1 = first try)
-        this_attempt = current_attempt + 1
+        # Idempotency guard: if provider_sid was already recorded before a crash, mark sent
+        if item.get("provider_sid"):
+            await self._handle_success(item, {"provider_sid": item["provider_sid"]}, now)
+            return False
 
-        # ── Step 1: Atomic Concurrency Lock ──────────────────────────────
+        content = item.get("message_content", "")
+        try:
+            result = await ProviderAdapter.send_message(phone, content, attempt_count=this_attempt)
+        except Exception as e:
+            result = {
+                "success": False,
+                "provider_sid": None,
+                "error": str(e),
+                "outcome": "temporary",
+                "reschedule_at": None,
+            }
+
+        if result.get("success"):
+            await self._handle_success(item, result, now)
+            return False
+        if result.get("outcome") == "permanent":
+            await self._handle_permanent_failure(item, result, now, this_attempt)
+            return False
+        return await self._handle_transient_failure(item, result, now, this_attempt)
+
+    async def _process_item(self, item: Dict[str, Any]):
+        """Backward-compatible wrapper for direct test invocations."""
+        item_id = item.get("id")
+        now = datetime.now(timezone.utc)
         lock_result = await self.db.messages.update_one(
             {"id": item_id, "status": {"$in": ["pending", "retry_wait"]}},
-            {"$set": {
-                "status": "processing",
-                "attempt_count": this_attempt,
-                "processing_started_at": now.isoformat(),
-                "updated_at": now.isoformat(),
-            }},
+            {
+                "$set": {"status": "processing", "locked_at": now, "updated_at": now.isoformat()},
+                "$inc": {"attempt_count": 1, "retry_count": 1},
+            },
         )
         if lock_result.modified_count == 0:
-            return  # Another worker already grabbed it
-
-        # ── Step 2: Get message content ───────────────────────────────────
-        content = item.get("message_content", "")
-
-        try:
-            # ── Step 3: Call DummyGateProvider ────────────────────────────
-            try:
-                result = await ProviderAdapter.send_message(phone, content, attempt_count=this_attempt)
-            except Exception as e:
-                result = {
-                    "success": False,
-                    "provider_sid": None,
-                    "error": str(e),
-                    "outcome": "temporary",
-                    "reschedule_at": None,
-                }
-
-            # ── Step 4: State Transition Triage ───────────────────────────
-            if result.get("success"):
-                await self._handle_success(item, result, now)
-            elif result.get("outcome") == "permanent":
-                await self._handle_permanent_failure(item, result, now, this_attempt)
-            else:
-                # Transient failure (network / rate_limit)
-                await self._handle_transient_failure(item, result, now, this_attempt)
-
-            # ── Step 5: Update batch & campaign stats ─────────────────────
-            await self._update_batch_stats(item.get("batch_id"), user_id)
-            campaign_id = item.get("campaign_id")
-            if campaign_id:
-                await self._update_campaign_stats(campaign_id)
-
-        finally:
-            # ── Step 6: Strict Deadlock Fallback ─────────────────────────
-            # If the item is STILL 'processing' after everything (crash/timeout), release it.
-            stuck_check = await self.db.messages.find_one(
-                {"id": item_id, "status": "processing"}
-            )
-            if stuck_check:
-                now_iso = datetime.now(timezone.utc).isoformat()
-                logger.error(
-                    f"[Worker] ⚠ Item {item_id} stuck in processing. Releasing to failed_permanently."
-                )
-                await self.db.messages.update_one(
-                    {"id": item_id},
-                    {"$set": {
-                        "status": "failed_permanently",
-                        "failure_reason": "worker_crash_or_timeout",
-                        "dlq_at": now_iso,
-                        "updated_at": now_iso,
-                    }}
-                )
+            return
+        updated = await self.db.messages.find_one({"id": item_id}, {"_id": 0}) or item
+        await self._process_claimed_item(updated)
 
     # ──────────────────────────────────────────────────────────────────────
     # Success Handler
@@ -358,6 +462,7 @@ class SchedulerWorker:
                 "status": "sent",
                 "provider_sid": provider_sid,
                 "delivered_at": now_iso,
+                "locked_at": None,
                 "failure_reason": None,
                 "updated_at": now_iso,
             },
@@ -391,6 +496,8 @@ class SchedulerWorker:
                 "status": "failed_permanently",
                 "failure_reason": error_msg,
                 "attempt_count": this_attempt,
+                "retry_count": this_attempt,
+                "locked_at": None,
                 "dlq_at": now_iso,
                 "delivered_at": None,
                 "updated_at": now_iso,
@@ -413,31 +520,36 @@ class SchedulerWorker:
     # Transient Failure Handler (retry or DLQ after 3 attempts)
     # ──────────────────────────────────────────────────────────────────────
 
-    async def _handle_transient_failure(self, item: Dict, result: Dict, now: datetime, this_attempt: int):
+    async def _handle_transient_failure(self, item: Dict, result: Dict, now: datetime, this_attempt: int) -> bool:
         """
-        Transient failure (network, rate_limit).
-        If attempt_count < MAX_RETRY_COUNT → retry_wait with backoff.
-        If attempt_count >= MAX_RETRY_COUNT → failed_permanently (DLQ).
+        Transient failure (network, rate_limit, outside_working_hours, whatsapp_disconnected).
+        Returns True if a campaign-wide cooldown was triggered (O(1) campaign gate).
         """
         item_id = item.get("id")
         error_msg = result.get("error", "unknown_error")
         now_iso = now.isoformat()
 
+        # Provider-wide pauses shouldn't burn the message's 3 retry attempts
+        defer_without_penalty = error_msg in ("outside_working_hours", "whatsapp_disconnected")
+        effective_attempt = max(0, this_attempt - 1) if defer_without_penalty else this_attempt
+
         error_entry = {
             "timestamp": now_iso,
             "code": error_msg,
             "message": f"Transient failure: {error_msg}",
-            "attempt_count": this_attempt,
+            "attempt_count": effective_attempt if not defer_without_penalty else this_attempt,
         }
 
-        if this_attempt >= MAX_RETRY_COUNT:
+        if not defer_without_penalty and effective_attempt >= MAX_RETRY_COUNT:
             # ── Exhausted Retries → DLQ ───────────────────────────────────
             await self.db.messages.update_one(
                 {"id": item_id},
                 {"$set": {
                     "status": "failed_permanently",
                     "failure_reason": error_msg,
-                    "attempt_count": this_attempt,
+                    "attempt_count": effective_attempt,
+                    "retry_count": effective_attempt,
+                    "locked_at": None,
                     "dlq_at": now_iso,
                     "delivered_at": None,
                     "updated_at": now_iso,
@@ -446,48 +558,58 @@ class SchedulerWorker:
             )
             logger.warning(
                 f"[Worker] ✗ FAILED_PERMANENTLY {item.get('phone_number')} "
-                f"after {this_attempt} attempts: {error_msg}"
+                f"after {effective_attempt} attempts: {error_msg}"
             )
-        else:
-            # ── Schedule Retry ────────────────────────────────────────────
-            backoff_seconds = RETRY_BACKOFF_BY_ATTEMPT.get(this_attempt, 30)
-            next_attempt_at = now + timedelta(seconds=backoff_seconds)
+            return False
 
-            await self.db.messages.update_one(
-                {"id": item_id},
+        # ── Schedule Retry (honoring provider reschedule_at or backoff + jitter) ──
+        reschedule_at = result.get("reschedule_at")
+        if reschedule_at is not None:
+            if isinstance(reschedule_at, str):
+                reschedule_at = datetime.fromisoformat(reschedule_at.replace("Z", "+00:00"))
+            if reschedule_at.tzinfo is None:
+                reschedule_at = reschedule_at.replace(tzinfo=timezone.utc)
+            next_attempt_at = reschedule_at + timedelta(seconds=random.uniform(0.0, 3.0))
+        else:
+            backoff_seconds = RETRY_BACKOFF_BY_ATTEMPT.get(max(1, effective_attempt), 30)
+            jitter = random.uniform(0.0, 3.0)
+            next_attempt_at = now + timedelta(seconds=backoff_seconds + jitter)
+
+        await self.db.messages.update_one(
+            {"id": item_id},
+            {"$set": {
+                "status": "retry_wait",
+                "failure_reason": error_msg,
+                "attempt_count": effective_attempt,
+                "retry_count": effective_attempt,
+                "locked_at": None,
+                "next_attempt_at": next_attempt_at,
+                "updated_at": now_iso,
+            },
+            "$push": {"error_log": error_entry}},
+        )
+        logger.warning(
+            f"[Worker] ⟳ RETRY_WAIT {item.get('phone_number')} "
+            f"(attempt {effective_attempt}/{MAX_RETRY_COUNT}, "
+            f"next at {next_attempt_at.isoformat()}, reason={error_msg})"
+        )
+
+        # O(1) Campaign Cooldown Gate (avoids mutating thousands of untouched messages)
+        if error_msg in ("rate_limit", "outside_working_hours", "whatsapp_disconnected") and item.get("campaign_id"):
+            await self.db.campaigns.update_one(
+                {"_id": item["campaign_id"]},
                 {"$set": {
-                    "status": "retry_wait",
-                    "failure_reason": error_msg,
-                    "attempt_count": this_attempt,
-                    "next_attempt_at": next_attempt_at,
-                    "updated_at": now_iso,
-                },
-                "$push": {"error_log": error_entry}},
+                    "cooldown_until": next_attempt_at,
+                    "cooldown_reason": error_msg,
+                    "updated_at": now,
+                }},
             )
             logger.warning(
-                f"[Worker] ⟳ RETRY_WAIT {item.get('phone_number')} "
-                f"(attempt {this_attempt}/{MAX_RETRY_COUNT}, "
-                f"next in {backoff_seconds}s at {next_attempt_at.isoformat()})"
+                f"[Worker] ⏰ Campaign {item['campaign_id']} entered cooldown until "
+                f"{next_attempt_at.isoformat()} ({error_msg})"
             )
-
-            # If rate_limit — bulk-reschedule all other pending messages for this campaign
-            if error_msg == "rate_limit" and item.get("campaign_id"):
-                await self.db.messages.update_many(
-                    {
-                        "campaign_id": item["campaign_id"],
-                        "status": {"$in": ["pending", "retry_wait", "processing"]},
-                        "id": {"$ne": item_id},
-                    },
-                    {"$set": {
-                        "next_attempt_at": next_attempt_at,
-                        "failure_reason": "rate_limit",
-                        "status": "retry_wait",
-                        "updated_at": now_iso,
-                    }},
-                )
-                logger.warning(
-                    f"[Worker] ⏰ Rate limit bulk-reschedule for campaign {item['campaign_id']}"
-                )
+            return True
+        return False
 
     # ──────────────────────────────────────────────────────────────────────
     # Cancel Handler
@@ -651,8 +773,9 @@ class SchedulerWorker:
             status = "pending"
 
         # Don't override manual pause/cancel
+        now_utc = datetime.now(timezone.utc)
         current = await self.db.campaigns.find_one(
-            {"_id": campaign_id}, {"_id": 0, "status": 1}
+            {"_id": campaign_id}, {"_id": 0, "status": 1, "cooldown_until": 1}
         )
         if current and current.get("status") in ("paused", "cancelled", "stopped"):
             status = current["status"]
@@ -665,14 +788,24 @@ class SchedulerWorker:
             "messages_sent": total_sent,
             "messages_failed": total_failed,
             "segment_stats": segment_stats,
-            "updated_at": datetime.now(timezone.utc),
+            "updated_at": now_utc,
         }
+        if current and current.get("cooldown_until"):
+            cd = current["cooldown_until"]
+            if isinstance(cd, datetime):
+                if cd.tzinfo is None:
+                    cd = cd.replace(tzinfo=timezone.utc)
+                if cd <= now_utc:
+                    update_fields["cooldown_until"] = None
+                    update_fields["cooldown_reason"] = None
         if status == "completed":
+            update_fields["cooldown_until"] = None
+            update_fields["cooldown_reason"] = None
             current_comp = await self.db.campaigns.find_one(
                 {"_id": campaign_id}, {"_id": 0, "completed_at": 1}
             )
             if not current_comp or not current_comp.get("completed_at"):
-                update_fields["completed_at"] = datetime.now(timezone.utc)
+                update_fields["completed_at"] = now_utc
 
         await self.db.campaigns.update_one(
             {"_id": campaign_id},
@@ -683,20 +816,44 @@ class SchedulerWorker:
     # Public API for route layer
     # ──────────────────────────────────────────────────────────────────────
 
-    async def get_queue_stats(self) -> Dict[str, Any]:
-        """Get aggregate statistics about the message queue (from messages collection)."""
-        pipeline = [{"$group": {"_id": "$status", "count": {"$sum": 1}}}]
-        cursor = self.db.messages.aggregate(pipeline)
-        stats = {}
-        async for doc in cursor:
-            stats[doc["_id"]] = doc["count"]
+    async def get_queue_stats(self, user_id: Optional[str] = None, shop_id: Optional[str] = None) -> Dict[str, Any]:
+        """Get aggregate statistics about the message queue (scoped to user/shop)."""
+        return await compute_queue_stats(self.db, user_id=user_id, shop_id=shop_id)
 
-        return {
-            "pending": stats.get("pending", 0),
-            "processing": stats.get("processing", 0),
-            "retry_wait": stats.get("retry_wait", 0),
-            "sent": stats.get("sent", 0) + stats.get("delivered", 0),   # unified
-            "failed_permanently": stats.get("failed_permanently", 0) + stats.get("failed_final", 0),
-            "cancelled": stats.get("cancelled", 0),
-            "total": sum(stats.values()),
-        }
+
+async def compute_queue_stats(
+    db: Any,
+    user_id: Optional[str] = None,
+    shop_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute message queue counts without instantiating a SchedulerWorker."""
+    match_filter: Dict[str, Any] = {}
+    if user_id:
+        match_filter["user_id"] = user_id
+    if shop_id:
+        match_filter["shop_id"] = shop_id
+
+    pipeline: List[Dict[str, Any]] = []
+    if match_filter:
+        pipeline.append({"$match": match_filter})
+    pipeline.append({"$group": {"_id": "$status", "count": {"$sum": 1}}})
+
+    cursor = db.messages.aggregate(pipeline)
+    stats: Dict[str, int] = {}
+    async for doc in cursor:
+        stats[doc["_id"]] = doc["count"]
+
+    return {
+        "pending": stats.get("pending", 0),
+        "processing": stats.get("processing", 0),
+        "retry_wait": stats.get("retry_wait", 0),
+        "sent": stats.get("sent", 0) + stats.get("delivered", 0),
+        "failed_permanently": (
+            stats.get("failed_permanently", 0)
+            + stats.get("failed_final", 0)
+            + stats.get("failed", 0)
+        ),
+        "cancelled": stats.get("cancelled", 0),
+        "resolved": stats.get("resolved", 0),
+        "total": sum(stats.values()),
+    }

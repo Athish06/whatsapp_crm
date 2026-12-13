@@ -116,9 +116,15 @@ async def trigger_recalculate_insights(
 ):
     """Manually trigger recalculation of customer insights after product edits."""
     try:
+        user_id = current_user.get("user_id") or current_user.get("id")
+        shop = await db.shops.find_one({"id": shop_id, "user_id": user_id}, {"_id": 0, "id": 1})
+        if not shop:
+            raise HTTPException(status_code=404, detail="Shop not found")
         from services.insights_service import recalculate_all_insights
         count = await recalculate_all_insights(db, shop_id)
         return {"success": True, "recalculated_count": count}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error recalculating insights: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -172,6 +178,12 @@ class PreviewRequest(BaseModel):
     segment: Optional[str] = None
     customer_id: Optional[str] = None
     shop_id: Optional[str] = None
+    offer_strategy: Optional[str] = None
+    ai_mode: bool = True
+    fixed_product: Optional[str] = None
+    fixed_discount: Optional[str] = None
+    offer_id: Optional[str] = None
+    enable_upsell: bool = False
 
 
 @router.post("/{shop_id}/preview-template")
@@ -181,20 +193,21 @@ async def preview_template(
     current_user: dict = Depends(get_current_user),
     db: Any = Depends(Database.get_database),
 ):
-    """Hydrate a template with real customer data for live preview.
+    """Hydrate a template with real customer + offer data for live preview.
 
-    Uses customer_insights as the single source of truth for segments
-    and all 8 template variables.
+    Uses the exact same BatchService.hydrate_customer_message() engine as live sending.
     """
     import re
-    user_id = current_user.get("user_id") or current_user.get("id")
+    from services.batch_service import BatchService
+    from services.offers_service import OffersService
 
-    # Build customer query — customers collection is identity-only, no segment stored.
-    # Segment filtering is done via a join with customer_insights.
+    user_id = current_user.get("user_id") or current_user.get("id")
+    shop_doc = await db.shops.find_one({"id": shop_id, "user_id": user_id}, {"_id": 0, "shop_name": 1})
+    shop_name = (shop_doc or {}).get("shop_name", "")
+
     cust_query = {"user_id": user_id, "shop_id": shop_id}
 
     if body.segment and body.segment not in ("all", ""):
-        # Get customer_ids that belong to this segment from customer_insights
         seg_cursor = db.customer_insights.find(
             {"shop_id": shop_id, "segment": body.segment},
             {"_id": 0, "customer_id": 1}
@@ -209,9 +222,8 @@ async def preview_template(
             }
         cust_query["customer_id"] = {"$in": seg_customer_ids}
 
-    # Fetch available customers (limit 10 for the toggle)
     available_cursor = db.customers.find(
-        cust_query, {"_id": 0, "id": 1, "name": 1, "phone": 1, "customer_id": 1}
+        cust_query, {"_id": 0}
     ).limit(10)
     available_customers = [c async for c in available_cursor]
 
@@ -223,142 +235,149 @@ async def preview_template(
             "warning": "No customers found for this segment.",
         }
 
-    # Merge segment from customer_insights for UI compliance
+    # Batched insight lookup (eliminates N+1 query loop)
     cust_keys = [c.get("customer_id") or c.get("phone", "") for c in available_customers]
     insights_cursor = db.customer_insights.find(
         {"shop_id": shop_id, "customer_id": {"$in": cust_keys}},
-        {"customer_id": 1, "segment": 1}
+        {"_id": 0}
     )
-    insights_map = {doc["customer_id"]: doc.get("segment", "boring") async for doc in insights_cursor}
+    insights_by_key = {doc["customer_id"]: doc async for doc in insights_cursor}
     for c in available_customers:
         key = c.get("customer_id") or c.get("phone", "")
-        c["segment"] = insights_map.get(key, "boring")
+        c["segment"] = (insights_by_key.get(key) or {}).get("segment", "boring")
 
-    # Pick the requested customer or the first available with richest insight data
     chosen = None
-    chosen_insight = {}
+    chosen_insight: dict = {}
 
     if body.customer_id:
-        # body.customer_id may be our internal UUID or the natural customer_id
-        chosen_doc = await db.customers.find_one(
+        chosen = await db.customers.find_one(
             {"$or": [{"id": body.customer_id}, {"customer_id": body.customer_id}],
              "user_id": user_id, "shop_id": shop_id},
             {"_id": 0},
         )
-        if chosen_doc:
-            chosen = chosen_doc
-
-    if not chosen:
-        # Pick the first customer that has behavioral insight data (richest preview)
-        for ac in available_customers:
-            cust_key = ac.get("customer_id") or ac.get("phone", "")
-            insight = await db.customer_insights.find_one(
-                {"shop_id": shop_id, "customer_id": cust_key}, {"_id": 0}
-            )
-            if insight and insight.get("favorite_category"):
-                chosen = await db.customers.find_one(
-                    {"customer_id": cust_key, "shop_id": shop_id, "user_id": user_id},
-                    {"_id": 0},
-                )
-                chosen_insight = insight
-                break
-        if not chosen:
-            chosen = await db.customers.find_one(
-                {"customer_id": available_customers[0].get("customer_id"),
-                 "shop_id": shop_id, "user_id": user_id},
-                {"_id": 0},
+        if chosen:
+            ck = chosen.get("customer_id") or chosen.get("phone", "")
+            chosen_insight = insights_by_key.get(ck) or await db.customer_insights.find_one(
+                {"shop_id": shop_id, "customer_id": ck}, {"_id": 0}
             ) or {}
 
-    # Fetch insight data for this customer from customer_insights (single source of truth)
-    if not chosen_insight:
-        cust_id_for_insight = chosen.get("customer_id") or chosen.get("phone", "")
-        chosen_insight = await db.customer_insights.find_one(
-            {"shop_id": shop_id, "customer_id": cust_id_for_insight}, {"_id": 0}
-        ) or {}
+    if not chosen:
+        for ac in available_customers:
+            ck = ac.get("customer_id") or ac.get("phone", "")
+            ins = insights_by_key.get(ck)
+            if ins and ins.get("favorite_category"):
+                chosen = ac
+                chosen_insight = ins
+                break
+        if not chosen:
+            chosen = available_customers[0]
+            ck = chosen.get("customer_id") or chosen.get("phone", "")
+            chosen_insight = insights_by_key.get(ck) or {}
 
-    # Match offer for preview customer
-    offer_title = "Great deals throughout our store"
-    offer_discount_str = "the best wholesale prices"
-    offer_product_str = "your next household purchase"
+    # Resolve strategy & offers identically to BatchService.create_batch()
+    resolved_strategy = BatchService._resolve_offer_strategy(
+        body.offer_strategy, body.ai_mode, body.fixed_product, body.offer_id
+    )
+    cust_key = chosen.get("customer_id") or chosen.get("phone", "")
+    customer_offers = []
+    explicit_offer = None
+    prod_name_map = {}
 
     try:
-        from services.offers_service import OffersService
-        offers_svc = OffersService(db)
-        cust_key = chosen.get("customer_id") or chosen.get("phone", "")
-        offer_match_map = await offers_svc.match_offers_to_customers(shop_id, user_id)
-        best_offer = offer_match_map.get(cust_key) or {}
-        if best_offer:
-            offer_title = best_offer.get("title", "") or "Great deals throughout our store"
-            offer_discount_type  = best_offer.get("discount_type", "")
-            offer_discount_value = best_offer.get("discount_value", "")
-            if offer_discount_type == "percentage":
-                offer_discount_str = f"{offer_discount_value}% OFF"
-            elif offer_discount_type == "flat":
-                offer_discount_str = f"₹{offer_discount_value} OFF"
-            elif offer_discount_type == "bogo":
-                offer_discount_str = "Buy 1 Get 1 Free"
-            else:
-                offer_discount_str = str(offer_discount_value) if offer_discount_value else "the best wholesale prices"
-            
-            product_ids = best_offer.get("product_ids", [])
-            if product_ids:
-                # Look up product names from inventory instead of showing raw IDs
-                prod_docs = await db.products.find(
-                    {"shop_id": shop_id, "product_id": {"$in": [str(pid) for pid in product_ids]}},
-                    {"_id": 0, "product_name": 1, "product_id": 1}
-                ).to_list(length=50)
-                name_map = {doc["product_id"]: doc.get("product_name", "") for doc in prod_docs}
-                product_names = [name_map.get(str(pid), str(pid)) for pid in product_ids]
-                offer_product_str = ", ".join(n for n in product_names if n)
-                if not offer_product_str:
-                    offer_product_str = "your next household purchase"
-            else:
-                offer_product_str = "your next household purchase"
+        prod_docs = await db.products.find(
+            {"shop_id": shop_id},
+            {"_id": 0, "product_name": 1, "product_id": 1}
+        ).to_list(length=5000)
+        prod_name_map = {doc["product_id"]: doc.get("product_name", "") for doc in prod_docs}
+
+        if body.offer_id:
+            explicit_offer = await db.offers.find_one(
+                {"shop_id": shop_id, "id": body.offer_id, "is_active": True}, {"_id": 0}
+            )
+
+        if resolved_strategy == "automated":
+            offers_svc = OffersService(db)
+            offer_match_map = await offers_svc.match_offers_to_customers(
+                shop_id, user_id, enable_upsell=body.enable_upsell
+            )
+            customer_offers = list(offer_match_map.get(cust_key) or [])
     except Exception as _offer_err:
         logger.warning(f"Preview offer matching skipped: {_offer_err}")
 
-    # Build replacement map — the 11 smart variables
-    replacements = {
-        "customer_name": chosen.get("name", ""),
-        "segment": chosen_insight.get("segment", ""),
-        "favorite_category": chosen_insight.get("favorite_category", ""),
-        "favorite_premium_product": chosen_insight.get("favorite_premium_product", ""),
-        "favorite_bulk_product": chosen_insight.get("favorite_bulk_product", ""),
-        "second_favorite_premium_product": chosen_insight.get("second_favorite_premium_product", ""),
-        "recently_bought_product": chosen_insight.get("recently_bought_product", ""),
-        "complementary_product": chosen_insight.get("complementary_product", ""),
-        "offer_title": offer_title,
-        "offer_discount": offer_discount_str,
-        "offer_product": offer_product_str,
-    }
+    hydrated, hydration_data, _ = BatchService.hydrate_customer_message(
+        template_content=body.template_text,
+        customer=chosen,
+        cust_insight=chosen_insight,
+        customer_offers=customer_offers,
+        seg_override=explicit_offer if resolved_strategy == "automated" else None,
+        prod_name_map=prod_name_map,
+        offer_strategy=resolved_strategy,
+        fixed_product=body.fixed_product,
+        fixed_discount=body.fixed_discount,
+        fixed_offer=explicit_offer if resolved_strategy == "fixed" else None,
+        shop_name=shop_name,
+    )
 
+    # Check for genuinely unrecognized/unresolved variables after hydration
+    unresolved = re.findall(r"\{\{([^}]+)\}\}", hydrated)
+    empty_fields = [k for k, v in hydration_data.items() if v in (None, "", "None") and f"{{{{{k}" in (body.template_text or "")]
 
-    # Hydrate
-    hydrated = body.template_text
-    for key, val in replacements.items():
-        hydrated = hydrated.replace("{{" + key + "}}", str(val or ""))
+    warnings = []
+    if unresolved:
+        warnings.append(f"Unrecognized variable(s): {', '.join(unresolved)}")
+    if resolved_strategy == "automated" and not customer_offers and re.search(r"\{\{\s*(?:#if\s+)?offer_", body.template_text or ""):
+        warnings.append("No active offers matched for this shop/customer — offer tags resolved empty (or used safety fallback).")
 
-    # Check for unresolved variables
-    unresolved = re.findall(r"\{\{(\w+)\}\}", hydrated)
+    preview_offers = list(customer_offers)
+    if explicit_offer:
+        preview_offers = [explicit_offer] + [o for o in preview_offers if o.get("id") != explicit_offer.get("id")]
+
+    uses_single_offer_tag = bool(re.search(r"\{\{\s*offer_(?:title|discount|product)\b", body.template_text or ""))
+    uses_offer_list = bool(re.search(r"\{\{\s*offer_list\b", body.template_text or ""))
+    tip = None
+    if resolved_strategy == "automated" and len(preview_offers) > 1 and uses_single_offer_tag and not uses_offer_list:
+        tip = (
+            f"{len(preview_offers)} offers matched for this customer, but this template only uses single-offer "
+            f"tags ({{{{offer_title}}}} / {{{{offer_product}}}}). Add {{{{offer_list}}}} to display all matched offers."
+        )
 
     return {
         "hydrated_text": hydrated,
         "used_customer": {
-            "customer_id": chosen.get("customer_id") or chosen.get("id"),
+            "customer_id": cust_key or chosen.get("id"),
             "customer_name": chosen.get("name"),
-            "segment": chosen_insight.get("segment", ""),
+            "segment": chosen_insight.get("segment", "boring"),
         },
+        "customer_insights_summary": {
+            "favorite_category": chosen_insight.get("favorite_category"),
+            "favorite_premium_product": chosen_insight.get("favorite_premium_product"),
+            "favorite_bulk_product": chosen_insight.get("favorite_bulk_product"),
+            "recently_bought_product": chosen_insight.get("recently_bought_product"),
+            "complementary_product": chosen_insight.get("complementary_product"),
+        },
+        "matched_offers_count": len(preview_offers),
+        "matched_offers": [
+            {
+                "id": o.get("id"),
+                "title": o.get("title"),
+                "match_score": o.get("match_score"),
+                "match_reasons": o.get("match_reasons", []),
+            }
+            for o in preview_offers
+        ],
         "available_customers": [
             {
-                "id": c.get("id") or c.get("customer_id"),
+                "id": c.get("customer_id") or c.get("id"),
                 "name": c.get("name", ""),
-                "segment": c.get("segment", ""),  # kept for UI compat
+                "segment": c.get("segment", "boring"),
             }
             for c in available_customers
         ],
-        "replacements_applied": replacements,
+        "replacements_applied": hydration_data,
         "unresolved_variables": unresolved,
-        "warning": "Some variables could not be filled — customer may lack transaction data." if unresolved else None,
+        "empty_variables_used": empty_fields,
+        "tip": tip,
+        "warning": " | ".join(warnings) if warnings else None,
     }
 
 
@@ -380,15 +399,15 @@ async def resend_campaign_messages(
 
     Max 2 retries per message. After that, messages move to dead_letter status.
     """
-    from datetime import timedelta
-    from services import BatchService
+    from datetime import timedelta, timezone
+    from services.monitoring_service import TERMINAL_FAILED_STATUSES
 
     user_id = current_user.get("user_id") or current_user.get("id")
 
     # Get batch IDs for this campaign
     batch_ids = [
         b["id"] async for b in db.batches.find(
-            {"campaign_id": campaign_id, "user_id": user_id}, {"_id": 0, "id": 1}
+            {"campaign_id": campaign_id, "user_id": user_id, "shop_id": shop_id}, {"_id": 0, "id": 1}
         )
     ]
     if not batch_ids:
@@ -396,96 +415,70 @@ async def resend_campaign_messages(
 
     # Determine which statuses to re-queue
     if body.mode == "failed":
-        target_statuses = ["failed"]
+        target_statuses = list(TERMINAL_FAILED_STATUSES)
     elif body.mode == "unsent":
-        target_statuses = ["cancelled", "unsent"]
+        target_statuses = ["cancelled", "unsent", "paused"]
     else:
-        target_statuses = ["failed", "cancelled", "unsent"]
+        target_statuses = [*TERMINAL_FAILED_STATUSES, "cancelled", "unsent", "paused"]
 
-    # Find eligible messages (retry_count < 2)
     messages = await db.messages.find(
         {
             "batch_id": {"$in": batch_ids},
             "status": {"$in": target_statuses},
-            "retry_count": {"$lt": 2},
         },
         {"_id": 0},
     ).to_list(10000)
 
     if not messages:
-        # Check if any are past max retries
-        dead_count = await db.messages.count_documents(
-            {"batch_id": {"$in": batch_ids}, "status": {"$in": target_statuses}, "retry_count": {"$gte": 2}}
-        )
         return {
             "message": "No messages eligible for resend.",
             "requeued": 0,
-            "dead_letter": dead_count,
+            "skipped_invalid": 0,
         }
 
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     requeued = 0
-    dead = 0
+    skipped_invalid = 0
+    affected_batches = set()
 
     for msg in messages:
-        retry = msg.get("retry_count", 0) + 1
-        if retry > 2:
-            # Move to dead_letter
-            await db.messages.update_one(
-                {"id": msg["id"]},
-                {"$set": {"status": "dead_letter", "retry_count": retry}},
-            )
-            dead += 1
+        if msg.get("failure_reason") == "invalid_number" and body.mode == "failed":
+            skipped_invalid += 1
             continue
 
-        # Re-queue
-        scheduled = now + timedelta(minutes=5)
+        scheduled = now + timedelta(seconds=5)
         await db.messages.update_one(
             {"id": msg["id"]},
-            {"$set": {"status": "pending", "retry_count": retry, "scheduled_at": scheduled, "error": None}},
+            {"$set": {
+                "status": "pending",
+                "attempt_count": 0,
+                "retry_count": 0,
+                "locked_at": None,
+                "failure_reason": None,
+                "scheduled_at": scheduled,
+                "next_attempt_at": scheduled,
+                "error": None,
+                "updated_at": now.isoformat(),
+            }},
         )
-        # Also re-create queue item
-        await db.msg_queues.update_one(
-            {"message_id": msg["id"]},
-            {
-                "$set": {
-                    "status": "pending",
-                    "scheduled_at": scheduled,
-                    "updated_at": now.isoformat(),
-                },
-                "$setOnInsert": {
-                    "id": msg["id"],
-                    "message_id": msg["id"],
-                    "user_id": user_id,
-                    "campaign_id": campaign_id,
-                    "batch_id": msg["batch_id"],
-                    "customer_id": msg.get("customer_id"),
-                    "phone_number": msg.get("phone_number"),
-                    "customer_segment": msg.get("customer_segment", "boring"),
-                    "priority": msg.get("priority", 4),
-                    "created_at": now.isoformat(),
-                },
-            },
-            upsert=True,
-        )
+        affected_batches.add(msg["batch_id"])
         requeued += 1
 
-    # Reset the parent batches that contained failed messages back to pending
+    # Reset affected batches & parent campaign back to active sending
     if requeued > 0:
-        affected_batch_ids = list({m["batch_id"] for m in messages})
         await db.batches.update_many(
-            {"id": {"$in": affected_batch_ids}, "status": {"$in": ["failed", "completed", "cancelled"]}},
-            {"$set": {"status": "pending"}},
+            {"id": {"$in": list(affected_batches)}},
+            {"$set": {"status": "pending", "updated_at": now.isoformat()}},
         )
         await db.campaigns.update_one(
-            {"_id": campaign_id},
-            {"$set": {"status": "pending", "updated_at": now}},
+            {"_id": campaign_id, "user_id": user_id},
+            {"$set": {"status": "sending", "cooldown_until": None, "updated_at": now}},
         )
 
     return {
-        "message": f"Re-queued {requeued} messages. {dead} moved to dead letter (max retries).",
+        "message": f"Re-queued {requeued} messages" + (f" (skipped {skipped_invalid} invalid numbers)." if skipped_invalid else "."),
         "requeued": requeued,
-        "dead_letter": dead,
+        "skipped_invalid": skipped_invalid,
     }
 
 

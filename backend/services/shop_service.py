@@ -411,7 +411,6 @@ class ShopService:
         (
             customers,
             products,
-            legacy_products,
             transactions,
             insights,
             behavior,
@@ -430,7 +429,7 @@ class ShopService:
             "message": "Shop and all associated data deleted permanently",
             "shop_deleted": shop_del.deleted_count,
             "customers_deleted": customers.deleted_count,
-            "products_deleted": products.deleted_count + legacy_products.deleted_count,
+            "products_deleted": products.deleted_count,
             "transactions_deleted": transactions.deleted_count,
             "insights_deleted": insights.deleted_count,
             "behavior_maps_deleted": behavior.deleted_count,
